@@ -81,18 +81,25 @@ describe('ConfigService.resolveApiKey', () => {
       .mockResolvedValue({ created_by: 'creator-1', session_id: 'session-1' });
     service.app = {
       service: (name: string) =>
-        name === 'tasks' ? { get } : { get: async () => ({ agentic_tool: 'codex' }) },
+        name === 'tasks'
+          ? { get }
+          : { get: async () => ({ agentic_tool: 'codex', branch_id: 'branch-1' }) },
     } as never;
     await expect(
       service.resolveApiKey(
         { taskId: 'task-1' as TaskID, keyName: 'OPENAI_API_KEY', tool: 'codex' },
         {
           provider: 'socketio',
+          tenant: { tenant_id: 'tenant-1' },
           user: { user_id: 'creator-1' },
           authentication: {
             strategy: 'jwt',
+            accessToken: 'synthetic-task-token',
             payload: {
               type: 'executor-session',
+              sub: 'creator-1',
+              tenant_id: 'tenant-1',
+              branch_id: 'branch-1',
               purpose: 'executor-task',
               task_id: 'task-1',
               session_id: 'session-1',
