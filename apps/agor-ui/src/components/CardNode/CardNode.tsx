@@ -35,6 +35,8 @@ import { ensureColorVisible, isDarkTheme } from '../../utils/theme';
 import { EntityColorPicker } from '../EntityColorPicker';
 import { MarkdownPreview } from '../MarkdownRenderer';
 
+export const CARD_WIDTH = GENERIC_BOARD_CARD_LAYOUT.width;
+
 export interface CardNodeData {
   card: CardWithType;
   isPinned?: boolean;
