@@ -2307,7 +2307,7 @@ describe('board layout tools with branch entities present', () => {
     expect(parsed.requiredWidth).toBeGreaterThan(300);
   });
 
-  it('moves a grid zone as one rectangle at its shown height, never its cards', async () => {
+  it('moves a grid zone as one rectangle at its stored size, never its cards', async () => {
     const boardPatches: Array<Record<string, unknown>> = [];
     const { app } = makeApp({
       boardPatches,
@@ -2328,7 +2328,7 @@ describe('board layout tools with branch entities present', () => {
         }),
       ],
       objects: {
-        // Stored height is stale: the canvas shows two cards side by side.
+        // Arranging never resizes a zone, so the canvas shows its stored size.
         'zone-grid': { type: 'zone', x: 900, y: 900, width: 760, height: 1400, layout: 'grid' },
       },
     });
@@ -2343,10 +2343,10 @@ describe('board layout tools with branch entities present', () => {
     const layout = boardPatches.find((patch) => patch._action === 'applyLayout');
     if (!layout) throw new Error('expected an atomic layout write');
     expect(layout.placements).toEqual({});
-    // Header 80 + a 200px row + 20px padding: the height the canvas shows.
+    // The zone keeps its saved width and height; cards that do not fit overflow it.
     expect(
       (layout.objects as Record<string, { width: number; height: number }>)['zone-grid']
-    ).toMatchObject({ width: 760, height: 300, layout: 'grid' });
+    ).toMatchObject({ width: 760, height: 1400, layout: 'grid' });
   });
 
   it('sizes a zone from the order the arrange will actually use', async () => {
