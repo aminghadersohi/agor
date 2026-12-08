@@ -10,7 +10,6 @@
  * treat an arranged zone as one opaque rectangle at the size it is shown.
  */
 import type {
-  BoardPosition,
   SuspendedZoneLayout,
   ZoneBoardObject,
   ZoneLayout,
@@ -19,9 +18,6 @@ import type {
 import {
   type AutoZoneLayout,
   isAutoZoneLayout,
-  orderZoneEntities,
-  planZoneGrid,
-  sanitizeZoneOrder,
   ZONE_LAYOUTS,
   zoneLayoutOf,
 } from '../utils/zone-layout.js';
@@ -101,27 +97,14 @@ export function resolveZoneLayoutWrite<T extends ZoneLayoutFields>(
   return { ...unspecified, layout_binding: 'inherit' } as T;
 }
 
-export interface ArrangedZoneItem {
-  /** Canvas node id: the branch id, or `card-<card id>`. */
-  id: string;
-  /** Stored zone-relative position; orders items the zone hasn't listed yet. */
-  position: BoardPosition;
-  /** Rendered (or estimated) height. */
-  height: number;
-}
-
 /**
- * The size a row, column or grid zone is shown at: its columns' width and its
- * cards' height, computed the way the canvas places them. Policy engines use
- * this instead of the stored size, which an arranged zone does not maintain.
+ * The size a row, column or grid zone is shown at. Arranging never resizes a
+ * zone: it keeps the width and height people set and cards that do not fit
+ * overflow it, so this is the stored size. Undefined for free and policy zones.
  */
 export function arrangedZoneShownSize(
-  zone: Pick<ZoneBoardObject, 'layout' | 'width' | 'order'>,
-  items: readonly ArrangedZoneItem[]
+  zone: Pick<ZoneBoardObject, 'layout' | 'width' | 'height'>
 ): { width: number; height: number } | undefined {
-  const layout = arrangedZoneLayout(zone);
-  if (!layout) return undefined;
-  const ordered = orderZoneEntities(sanitizeZoneOrder(zone.order), zone.width, items);
-  const plan = planZoneGrid(layout, zone.width, ordered);
-  return { width: plan.contentWidth, height: plan.contentHeight };
+  if (!arrangedZoneLayout(zone)) return undefined;
+  return { width: zone.width, height: zone.height };
 }

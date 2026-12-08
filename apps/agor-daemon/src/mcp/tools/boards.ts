@@ -94,9 +94,6 @@ const BOARD_ACCESS_MODES = ['private', 'shared'] as const satisfies readonly Boa
 // These match the rendered React Flow nodes.  Keeping the dimensions here is
 // important: a zone arrange must never blindly use the branch-card spacing for
 // every entity or it can place the last row below the zone.
-/** The canvas's height estimate for an unmeasured card in a row, column or grid zone. */
-const ARRANGED_CARD_FALLBACK_HEIGHT = 120;
-
 const ARRANGE_DIMENSIONS = {
   branch: { width: 500, height: 200 },
   // A card with only a title is roughly one header row. Content adds height
@@ -403,18 +400,7 @@ async function arrangeBoardZones(
         );
       // A row, column or grid zone places its own cards: it moves as one
       // rectangle at the height it is shown, and its cards are never written.
-      const shown = arrangedZoneLayout(zone)
-        ? arrangedZoneShownSize(
-            zone,
-            contents.map((entity) => ({
-              id: entity.branch_id ?? `card-${entity.card_id}`,
-              position: entity.position,
-              height:
-                measuredSize(entity)?.height ??
-                (entity.entity_type === 'card' ? ARRANGED_CARD_FALLBACK_HEIGHT : 200),
-            }))
-          )
-        : undefined;
+      const shown = arrangedZoneLayout(zone) ? arrangedZoneShownSize(zone) : undefined;
       if (shown) {
         return {
           id: zoneId,
@@ -1045,7 +1031,7 @@ export function registerBoardTools(server: McpServer, ctx: McpContext): void {
     'agor_boards_update',
     {
       description:
-        'Update board metadata and manage zones/objects. Can update name, icon, background, and create/update zones for organizing branches. Unicode emoji is preferred for icons; common exact shortcodes like ":compass:" are accepted and normalized. Zone objects have: type="zone", x, y, width, height, label, borderColor, backgroundColor, borderStyle (optional), trigger (optional: "always_new" auto-creates sessions, "show_picker" shows agent selection), layout (optional; omit it to keep the current layout: "row", "column" and "grid" show pinned branches and cards side by side, in one column, or in rows and columns, parking the zone layout policy; "free" restores that policy, keeps an existing one, and otherwise gives the zone the board zone defaults. Set the arrange policy (manual/auto, preset, sort, resize) with agor_boards_set_zone_layout). Text objects have: type="text", x, y, text, fontSize, color. Markdown objects have: type="markdown", x, y, width, height, content.',
+        'Update board metadata and manage zones/objects. Can update name, icon, background, and create/update zones for organizing branches. Unicode emoji is preferred for icons; common exact shortcodes like ":compass:" are accepted and normalized. Zone objects have: type="zone", x, y, width, height, label, borderColor, backgroundColor, borderStyle (optional), trigger (optional: "always_new" auto-creates sessions, "show_picker" shows agent selection), layout (optional; omit it to keep the current layout: "row", "column" and "grid" show pinned branches and cards side by side, in one column, or in rows and columns, parking the zone layout policy; arranged zones keep their saved width and height, and cards may overflow; "free" restores that policy, keeps an existing one, and otherwise gives the zone the board zone defaults. Set the arrange policy (manual/auto, preset, sort, resize) with agor_boards_set_zone_layout). Text objects have: type="text", x, y, text, fontSize, color. Markdown objects have: type="markdown", x, y, width, height, content.',
       annotations: { idempotentHint: true },
       inputSchema: z.object({
         boardId: mcpRequiredId('boardId', 'Board'),

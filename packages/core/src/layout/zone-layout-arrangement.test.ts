@@ -111,20 +111,15 @@ describe('resolveZoneLayoutWrite', () => {
 });
 
 describe('arrangedZoneShownSize', () => {
-  it('sizes an arranged zone the way the canvas lays out its cards', () => {
-    const items = [
-      { id: 'a', position: { x: 0, y: 0 }, height: 200 },
-      { id: 'b', position: { x: 0, y: 300 }, height: 120 },
-    ];
-    // Header 80, 200 + gap 20 → 300, 120 → 420, padding 20 → 440.
-    expect(arrangedZoneShownSize(zone({ layout: 'column', width: 600 }), items)).toEqual({
+  it('shows an arranged zone at its stored size, whatever its cards need', () => {
+    expect(arrangedZoneShownSize(zone({ layout: 'column', width: 600, height: 300 }))).toEqual({
       width: 600,
-      height: 440,
+      height: 300,
     });
   });
 
   it('leaves free and policy zones to their stored size', () => {
-    expect(arrangedZoneShownSize(zone({ layout: autoPolicy }), [])).toBeUndefined();
-    expect(arrangedZoneShownSize(zone({ layout: 'free' }), [])).toBeUndefined();
+    expect(arrangedZoneShownSize(zone({ layout: autoPolicy }))).toBeUndefined();
+    expect(arrangedZoneShownSize(zone({ layout: 'free' }))).toBeUndefined();
   });
 });

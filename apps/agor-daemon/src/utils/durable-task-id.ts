@@ -10,5 +10,6 @@ export {
   interruptCorrectionTaskId,
   restartRecoveryTaskId,
   sessionReminderTaskId,
+  taskStartRetryTaskId,
   widgetAutoResumeTaskId,
 } from '@agor/core/ids';
