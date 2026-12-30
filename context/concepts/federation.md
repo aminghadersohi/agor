@@ -46,7 +46,16 @@ polling after 7 days regardless.
   The peer key's owner must be an admin on the peer (it creates branches there).
 - **The key is write-only.** Sealed with `encryptApiKey` (AGOR_MASTER_SECRET); responses carry
   only `api_key_hint` (last four characters). Remote error text is bounded and has `agor_sk_…`
-  redacted before it is stored or returned.
+  and URL userinfo redacted before it is stored or returned.
+- **Single-tenant only for outbound calls.** Peer create/patch, Test, and dispatch refuse with
+  `Forbidden` unless `multi_tenancy.mode` is `static`, and the poller starts only in static mode:
+  a tenant admin on a shared daemon must not be able to make it call into the host's network.
+  Listing and removing existing rows stay available.
+- **Bounded peer calls.** Every request has a timeout (10s probe/poll, 60s session create, 180s
+  branch create), refuses redirects (`redirect: 'error'`, so the bearer key never follows one),
+  and reads at most 1 MiB of body. Peer URLs may be LAN or loopback but never link-local or
+  instance-metadata hosts (literal check; admins configure peers, so DNS rebinding is out of
+  scope).
 - **No network inside a database unit.** Routes are `identity-only`
   (`createTenantScopedAuthenticatedRouteRegistrar({ transaction: false })`); every read/write
   opens its own short tenant unit through `TenantBoundDataAccess`.
