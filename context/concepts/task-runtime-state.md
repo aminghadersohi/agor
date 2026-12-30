@@ -239,6 +239,10 @@ an explicit mapping-review point.
 - A stale heartbeat requests containment using the expected status and
   heartbeat timestamp as race fences. A newer heartbeat makes that claim lose
   safely.
+- Heartbeats are written through the daemon's database, so a database outage
+  ages every live heartbeat. After a failed discovery scan, stale-heartbeat
+  discovery stays suspended until one full stale window has passed since a
+  scan succeeded again; dead executors are reaped one window later.
 - Scans are bounded and indexed, and each category advances an independent
   keyset cursor with wraparound so a held/failing page cannot starve later
   Tasks or tenants. PostgreSQL uses database time; startup offset, saturated
@@ -408,7 +412,9 @@ at boot (`isOwnedStandalonePostgres` in `startup.ts`) it keeps the single-daemon
 startup repair, clean-shutdown sentinel, and shutdown containment: no other
 replica can own its Tasks. Ownership is acquired before bootstrap and new
 admissions are transactionally fenced; owner disconnect never settles or retries
-running Tasks. This does not make its deployment HA. See the UPS section of the configuration guide and
+running Tasks. The controller reacquires in-process after a disconnect (PostgreSQL
+restart/crash recovery) only while the durable binding still names its own boot;
+a superseding owner, foreign host, or corrupt binding blocks it until restart. This does not make its deployment HA. See the UPS section of the configuration guide and
 `packages/core/src/db/standalone-power-owner.ts`.
 
 Standalone graceful shutdown preserves historical local executor

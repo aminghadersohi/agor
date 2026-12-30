@@ -853,13 +853,20 @@ async function startDaemonWithOwnedMetrics(
     const { db } = await initializeDatabase(databaseUrl, {
       tenantId: multiTenancy.mode === 'static' ? multiTenancy.static_tenant_id : undefined,
       beforeInitialDataSetup: async (db) => {
-        if (effectiveConfig.deployment?.standalone_power_host_id) {
+        const standalonePowerHostId = effectiveConfig.deployment?.standalone_power_host_id;
+        if (standalonePowerHostId) {
           const owner = await StandalonePowerOwner.acquire(
             databaseUrl,
             multiTenancy.static_tenant_id,
-            effectiveConfig.deployment.standalone_power_host_id
+            standalonePowerHostId
           );
-          powerPolicyController.setOwnership(owner);
+          // A PostgreSQL restart on the bound host drops the authority backend;
+          // reacquire in-process (only while the binding is still ours) instead
+          // of requiring a daemon restart that would kill live executors.
+          powerPolicyController.setOwnership(owner, {
+            reacquire: (previous) =>
+              StandalonePowerOwner.reacquire(databaseUrl, standalonePowerHostId, previous),
+          });
         }
         if (multiTenancy.mode === 'static') {
           await runWithTenantDatabaseScope(db, multiTenancy.static_tenant_id, (scoped) =>

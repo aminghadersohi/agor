@@ -1,4 +1,5 @@
 import { resolvePowerManagementConfig } from '@agor/core/config';
+import { type StandalonePowerOwner, StandalonePowerOwnershipError } from '@agor/core/db';
 import { describe, expect, it, vi } from 'vitest';
 import { PowerPolicyController } from './controller.js';
 import type { PowerPolicyClock } from './types.js';
@@ -334,4 +335,126 @@ it('evaluates staleness at admission even when no provider poll has run', async 
   const claim = vi.fn(async () => 'must not run');
   expect((await controller.withDispatchPermit('normal', claim)).decision.outcome).toBe('held');
   expect(claim).not.toHaveBeenCalled();
+});
+
+describe('standalone ownership supervision', () => {
+  class FakeOwner {
+    lost = false;
+    closed = 0;
+    refresh = vi.fn(async () => {});
+    stopAdmissions = vi.fn(() => {
+      this.lost = true;
+    });
+    close = vi.fn(async () => {
+      this.lost = true;
+      this.closed += 1;
+    });
+    get status(): 'owned' | 'lost' {
+      return this.lost ? 'lost' : 'owned';
+    }
+  }
+  const off = () => resolvePowerManagementConfig({ mode: 'off' });
+  const asOwner = (owner: FakeOwner) => owner as unknown as StandalonePowerOwner;
+  const supervised = (owner: FakeOwner, reacquire: () => Promise<StandalonePowerOwner>) => {
+    const controller = new PowerPolicyController(off(), null, new FakeClock());
+    // Long intervals: these tests drive supervision explicitly, never by timer.
+    controller.setOwnership(asOwner(owner), { reacquire, checkIntervalMs: 3_600_000 });
+    controller.start();
+    return controller;
+  };
+
+  it('does nothing while the authority backend is alive', async () => {
+    const owner = new FakeOwner();
+    const reacquire = vi.fn();
+    const controller = supervised(owner, reacquire);
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('owned');
+    expect(owner.refresh).toHaveBeenCalledOnce();
+    expect(reacquire).not.toHaveBeenCalled();
+    await controller.stop();
+  });
+
+  it('keeps admissions closed while lost, retries transient failures, then resumes', async () => {
+    const owner = new FakeOwner();
+    const replacement = new FakeOwner();
+    const reacquire = vi
+      .fn<() => Promise<StandalonePowerOwner>>()
+      .mockRejectedValueOnce(new StandalonePowerOwnershipError('unavailable'))
+      .mockRejectedValueOnce(new StandalonePowerOwnershipError('busy'))
+      .mockResolvedValueOnce(asOwner(replacement));
+    const controller = supervised(owner, reacquire);
+    owner.lost = true; // PostgreSQL crash recovery dropped the dedicated backend.
+    const claim = vi.fn(async () => 'claimed');
+    await expect(controller.withDispatchPermit('normal', claim)).rejects.toThrow(
+      /ownership unavailable/
+    );
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('retrying');
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('retrying');
+    await expect(controller.withDispatchPermit('normal', claim)).rejects.toThrow(
+      /ownership unavailable/
+    );
+    expect(claim).not.toHaveBeenCalled();
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('reacquired');
+    expect(reacquire).toHaveBeenCalledTimes(3);
+    expect(reacquire).toHaveBeenNthCalledWith(3, asOwner(owner));
+    expect(controller.status().ownership).toBe('owned');
+    await expect(controller.withDispatchPermit('normal', claim)).resolves.toMatchObject({
+      value: 'claimed',
+    });
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('owned');
+    await controller.stop();
+  });
+
+  it.each(['superseded', 'foreign_host', 'corrupt', 'privileged'] as const)(
+    'stays blocked for good when recovery is refused (%s)',
+    async (reason) => {
+      const owner = new FakeOwner();
+      const reacquire = vi.fn(async () => {
+        throw new StandalonePowerOwnershipError(reason);
+      });
+      const controller = supervised(owner, reacquire);
+      owner.lost = true;
+      await expect(controller.superviseOwnershipOnce()).resolves.toBe('blocked');
+      await expect(controller.superviseOwnershipOnce()).resolves.toBe('blocked');
+      expect(reacquire).toHaveBeenCalledOnce();
+      await expect(controller.withDispatchPermit('normal', async () => 1)).rejects.toThrow(
+        /ownership unavailable/
+      );
+      await controller.stop();
+    }
+  );
+
+  it('closes a replacement that finishes after shutdown began and never swaps it in', async () => {
+    const owner = new FakeOwner();
+    const replacement = new FakeOwner();
+    let finish!: () => void;
+    const reacquire = vi.fn(
+      () =>
+        new Promise<StandalonePowerOwner>((resolve) => {
+          finish = () => resolve(asOwner(replacement));
+        })
+    );
+    const controller = supervised(owner, reacquire);
+    owner.lost = true;
+    const supervising = controller.superviseOwnershipOnce();
+    await vi.waitFor(() => expect(reacquire).toHaveBeenCalledOnce());
+    const stopping = controller.stop();
+    finish();
+    await expect(supervising).resolves.toBe('idle');
+    await stopping;
+    expect(replacement.close).toHaveBeenCalledOnce();
+    expect(controller.status().ownership).toBe('lost');
+  });
+
+  it('never reacquires without a configured recovery path', async () => {
+    const owner = new FakeOwner();
+    const controller = new PowerPolicyController(off(), null, new FakeClock());
+    controller.setOwnership(asOwner(owner));
+    controller.start();
+    owner.lost = true;
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('idle');
+    await expect(controller.withDispatchPermit('normal', async () => 1)).rejects.toThrow(
+      /ownership unavailable/
+    );
+    await controller.stop();
+  });
 });

@@ -16,6 +16,7 @@ import {
 export const STANDALONE_POWER_OWNER_LOCK_FAMILY = 0x41475057;
 export const STANDALONE_POWER_OWNER_NAMESPACE = 'standalone_power_owner';
 export const STANDALONE_POWER_OWNER_KEY = 'binding';
+const REFRESH_TIMEOUT_MS = 5_000;
 interface Binding {
   version: 1;
   host: string;
@@ -24,12 +25,38 @@ interface Binding {
   backendStarted: string;
 }
 
+/**
+ * Why ownership is unavailable. The message never varies (it must not leak the
+ * private binding); the reason only tells the in-process recovery loop whether
+ * waiting can help.
+ * - `unavailable`: the authority connection or server failed (e.g. PostgreSQL
+ *   crash recovery). Transient.
+ * - `busy`: the EXCLUSIVE acquisition lock is held right now (a live owner, an
+ *   in-flight admission, or a racing acquirer). Transient for reacquisition
+ *   only while the durable binding still names this process's own boot.
+ * - `superseded`: the durable binding names a different boot. Another daemon
+ *   took ownership; this process must never take it back. Permanent.
+ * - `foreign_host`, `corrupt`, `privileged`: configuration faults. Permanent.
+ */
+export type StandalonePowerOwnershipFailure =
+  | 'unavailable'
+  | 'busy'
+  | 'superseded'
+  | 'foreign_host'
+  | 'corrupt'
+  | 'privileged';
+
 export class StandalonePowerOwnershipError extends Error {
-  constructor() {
+  constructor(readonly reason: StandalonePowerOwnershipFailure = 'unavailable') {
     super(
       'Standalone PostgreSQL ownership unavailable. New admissions and policy changes are blocked, including Off. Stop competing daemons and restart only on the bound host.'
     );
     this.name = 'StandalonePowerOwnershipError';
+  }
+
+  /** Waiting cannot help: the recovery loop must stay blocked until an operator restarts. */
+  get permanent(): boolean {
+    return this.reason !== 'unavailable' && this.reason !== 'busy';
   }
 }
 
@@ -44,12 +71,12 @@ function parseBinding(raw: string | null): Binding | null {
       !Number.isSafeInteger(value.pid) ||
       typeof value.backendStarted !== 'string'
     ) {
-      throw new StandalonePowerOwnershipError();
+      throw new StandalonePowerOwnershipError('corrupt');
     }
     return value;
   } catch {
     // Never expose a malformed private binding in a parser or database error.
-    throw new StandalonePowerOwnershipError();
+    throw new StandalonePowerOwnershipError('corrupt');
   }
 }
 
@@ -63,7 +90,13 @@ function parseBinding(raw: string | null): Binding | null {
  *
  * Binding is tenant-owned (forced RLS app_variables); the hashed host identity is
  * operator-provisioned and must never be copied to another machine. Boot/PID/host
- * are private, not telemetry. Disconnect is fail-closed; this object never reacquires.
+ * are private, not telemetry. Disconnect is fail-closed; an instance never revives.
+ *
+ * `reacquire` builds a NEW instance after the same process lost its connection
+ * (e.g. PostgreSQL crash recovery on the bound host). It goes through the same
+ * EXCLUSIVE acquisition and additionally requires the durable binding to still
+ * name the lost instance's boot, so a daemon that took ownership in between is
+ * never displaced (`superseded`, permanent).
  */
 export class StandalonePowerOwner {
   private lost = false;
@@ -83,35 +116,89 @@ export class StandalonePowerOwner {
     tenantId: string,
     hostId: string
   ): Promise<StandalonePowerOwner> {
+    return StandalonePowerOwner.acquireBinding(url, tenantId, hostId);
+  }
+
+  /**
+   * Same-process recovery after the authority connection was lost. Closes the
+   * lost instance first (releasing any lock its backend may still hold), then
+   * acquires a fresh boot only if the durable binding is still `previous`'s.
+   */
+  static async reacquire(
+    url: string,
+    hostId: string,
+    previous: StandalonePowerOwner
+  ): Promise<StandalonePowerOwner> {
+    await previous.close();
+    return StandalonePowerOwner.acquireBinding(url, previous.tenantId, hostId, previous.binding);
+  }
+
+  private static async acquireBinding(
+    url: string,
+    tenantId: string,
+    hostId: string,
+    expected?: Binding
+  ): Promise<StandalonePowerOwner> {
+    // The only connection is the reserved authority backend. postgres.js never
+    // settles a query issued on a reserved connection after its socket closed,
+    // so the close event itself is the loss signal (server restart, crash
+    // recovery, terminated backend); refresh() never has to probe a dead socket.
+    let built: StandalonePowerOwner | undefined;
+    let closed = false;
     const client = postgres(url, {
       max: 1,
       idle_timeout: 0,
       max_lifetime: 0,
       prepare: false,
       connection: { statement_timeout: 10000, idle_in_transaction_session_timeout: 15000 },
+      onclose: () => {
+        closed = true;
+        if (built) built.lost = true;
+      },
     });
     try {
       const connection = await client.reserve();
       const [role] =
         await connection`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`;
-      if (role.rolsuper || role.rolbypassrls) throw new StandalonePowerOwnershipError();
+      if (role.rolsuper || role.rolbypassrls) throw new StandalonePowerOwnershipError('privileged');
       await connection`BEGIN`;
       await connection`SELECT set_config('agor.tenant_id', ${tenantId}, true)`;
       const [lock] =
         await connection`SELECT pg_try_advisory_lock(${STANDALONE_POWER_OWNER_LOCK_FAMILY}, hashtext(${tenantId})) AS acquired, pg_backend_pid() AS pid,
         (SELECT backend_start::text FROM pg_stat_activity WHERE pid = pg_backend_pid()) AS started`;
-      if (!lock.acquired || typeof lock.started !== 'string')
-        throw new StandalonePowerOwnershipError();
       // postgres.js ReservedSql omits options; Drizzle needs the parent type codecs.
       // Queries still execute exclusively through the reserved backend, never the pool.
       const db = drizzle(Object.assign(connection, { options: client.options }), { schema });
       const repository = new AppVariableRepository(db as Database);
-      const owner = await runWithTenantContext(tenantId, async () => {
-        const previous = parseBinding(
+      const readBinding = async () =>
+        parseBinding(
           await repository.getPlain(STANDALONE_POWER_OWNER_NAMESPACE, STANDALONE_POWER_OWNER_KEY)
         );
+      // Reacquisition only continues the lost instance's own durable binding.
+      const assertStillOurs = (previous: Binding | null) => {
+        if (
+          expected &&
+          (!previous ||
+            previous.boot !== expected.boot ||
+            previous.pid !== expected.pid ||
+            previous.backendStarted !== expected.backendStarted)
+        ) {
+          throw new StandalonePowerOwnershipError('superseded');
+        }
+      };
+      if (!lock.acquired || typeof lock.started !== 'string') {
+        // A read needs no lock: a live competitor that re-bound ownership is
+        // reported as superseded at once instead of looking transiently busy.
+        if (expected)
+          await runWithTenantContext(tenantId, async () => assertStillOurs(await readBinding()));
+        throw new StandalonePowerOwnershipError('busy');
+      }
+      const owner = await runWithTenantContext(tenantId, async () => {
+        const previous = await readBinding();
         const host = createHash('sha256').update(hostId.toLowerCase()).digest('hex');
-        if (previous && previous.host !== host) throw new StandalonePowerOwnershipError();
+        if (previous && previous.host !== host)
+          throw new StandalonePowerOwnershipError('foreign_host');
+        assertStillOurs(previous);
         const binding: Binding = {
           version: 1,
           host,
@@ -130,10 +217,14 @@ export class StandalonePowerOwner {
         await connection`SELECT pg_advisory_unlock(${STANDALONE_POWER_OWNER_LOCK_FAMILY}, hashtext(${tenantId}))`;
         return new StandalonePowerOwner(client, connection, tenantId, binding);
       });
+      built = owner;
+      if (closed) owner.lost = true;
       return owner;
-    } catch {
+    } catch (error) {
       await client.end({ timeout: 0 });
-      throw new StandalonePowerOwnershipError();
+      throw error instanceof StandalonePowerOwnershipError
+        ? error
+        : new StandalonePowerOwnershipError('unavailable');
     }
   }
 
@@ -141,7 +232,7 @@ export class StandalonePowerOwner {
     this.lost = true;
   }
 
-  /** Close only the authority connection, never an executor or a Task. No auto-reacquire. */
+  /** Close only the authority connection, never an executor or a Task. Never revives this instance. */
   async close(): Promise<void> {
     this.lost = true;
     await this.client.end({ timeout: 0 });
@@ -150,11 +241,23 @@ export class StandalonePowerOwner {
   /** Read-only liveness refresh for the UI. Actual admission never trusts this cache. */
   async refresh(): Promise<void> {
     if (this.lost) return;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      const [row] = await this.connection`SELECT pg_backend_pid() AS pid`;
+      // Bounded: an unresponsive authority backend is as unusable as a dead one.
+      const probe = this.connection`SELECT pg_backend_pid() AS pid`;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('ownership probe timed out')),
+          REFRESH_TIMEOUT_MS
+        );
+        timer.unref?.();
+      });
+      const [row] = await Promise.race([probe, timeout]);
       if (Number(row.pid) !== this.binding.pid) this.lost = true;
     } catch {
       this.lost = true;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

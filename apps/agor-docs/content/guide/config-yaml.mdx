@@ -253,7 +253,21 @@ matching owner cannot admit against an already-bound tenant.
 
 **Ownership is independent of conservation.** Loss blocks new admissions and policy
 Apply even in Off or Observe. Ordinary reads and running Tasks are not stopped or
-suspended by this mechanism. The failed controller never reacquires automatically.
+suspended by this mechanism.
+
+If the dedicated ownership connection drops because PostgreSQL restarted or ran crash
+recovery on the bound host, the same daemon reacquires ownership by itself. It probes
+the connection every few seconds, retries with backoff (up to 30 seconds) while the
+server recovers, and resumes admissions once it holds the lock again. No daemon restart
+is needed, so running executors keep going. It only reacquires while the durable binding
+still names its own boot. If another daemon took ownership in the meantime, or the
+binding names a different host or is corrupt, this daemon stays blocked until an
+operator restarts it, as before. The daemon logs `ownership_reacquired` or
+`ownership_recovery_blocked` under `[power-policy]`. While the database itself is
+unreachable, executor heartbeats can't be recorded either. After the database comes
+back, the Task runtime reconciler waits one full stale-heartbeat window before it
+reaps executors whose heartbeats went stale during the outage.
+
 The UI refreshes ownership separately from the UPS source and policy mode; an
 `owned` display is only a recent observation, never the authority used by a claim.
 
