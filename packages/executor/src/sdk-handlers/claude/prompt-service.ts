@@ -298,7 +298,9 @@ If you continue to see authentication errors, please contact your Agor administr
     yield* this.promptSessionEvents(
       sessionId,
       `[Agor notice: ${SAVED_CONVERSATION_NOT_FOUND_NOTICE}]\n\n${recap}${prompt}`,
-      { ...options, resume: false }
+      // This synthesized message mixes history from multiple authors. Never
+      // attribute it to the current human or gateway at SDK trust gates.
+      { ...options, resume: false, promptOrigin: undefined }
     );
   }
 

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateId } from '@agor/core';
 import type { SDKMessage } from '@agor/core/sdk';
-import type { SessionID } from '@agor/core/types';
+import type { PromptOrigin, SessionID } from '@agor/core/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageRole } from '../../types.js';
 import { classifyClaudeResultFailure, MESSAGES } from './claude-error.js';
@@ -136,13 +136,15 @@ describe('Claude resume/fork of a missing transcript', () => {
           throw new Error('expected missing transcript');
         })
         .mockResolvedValueOnce(query(freshTurn()));
-      await drain(service, new AbortController());
+      await drain(service, new AbortController(), undefined, { kind: 'human' });
+      expect(vi.mocked(setupQuery).mock.calls[0][3]?.promptOrigin).toEqual({ kind: 'human' });
+      expect(vi.mocked(setupQuery).mock.calls[1][3]?.promptOrigin).toBeUndefined();
       expect(sessions.update.mock.calls.map(([, patch]) => patch.sdk_session_id)).toEqual([
         null,
         FRESH_SDK_ID,
       ]);
       const prompt = vi.mocked(setupQuery).mock.calls[1][1];
-      expect(prompt).toMatch(/expired.*\n.*\n?.*remember this.*answer/s);
+      expect(prompt).toMatch(/expired.*remember this.*answer/s);
       expect(prompt).not.toContain('other tenant');
       expect(prompt).toMatch(/continue$/);
       const dir = join(home, 'projects', '-my-repo-a-b');
@@ -342,7 +344,8 @@ describe('Claude resume/fork of a missing transcript', () => {
 async function drain(
   promptService: ClaudePromptService,
   abortController: AbortController,
-  onEvent?: (event: ProcessedEvent) => void
+  onEvent?: (event: ProcessedEvent) => void,
+  promptOrigin?: PromptOrigin
 ): Promise<ProcessedEvent[]> {
   const events: ProcessedEvent[] = [];
   for await (const event of promptService.promptSessionStreaming(
@@ -351,7 +354,9 @@ async function drain(
     undefined,
     undefined,
     undefined,
-    abortController
+    abortController,
+    undefined,
+    promptOrigin
   )) {
     events.push(event);
     onEvent?.(event);
