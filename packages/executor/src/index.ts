@@ -47,6 +47,7 @@ import { reportExecutorQuiescence } from './termination-report.js';
 import {
   isDaemonOwnedAbort,
   isExecutorCleanupUnverified,
+  markAgorAbortCause,
   markCoordinatorTerminationAbort,
 } from './termination-state.js';
 
@@ -376,7 +377,12 @@ export class AgorExecutor {
     if (task.termination_request.cause === 'authorization_revoked') {
       console.warn(AUTHORIZATION_REVOKED_TERMINATION_MESSAGE);
     }
-    markCoordinatorTerminationAbort(this.abortController);
+    const cause = task.termination_request.cause;
+    if (cause === 'sdk_health_failure' || cause === 'executor_interrupted') {
+      markAgorAbortCause(this.abortController, cause);
+    } else {
+      markCoordinatorTerminationAbort(this.abortController);
+    }
     // Keep task-scoped heartbeat/pulse reporting alive until ToolRegistry.execute
     // and provider cleanup actually return. STOPPING is still live work; hiding
     // its liveness here makes a slow or ignored cancellation indistinguishable
@@ -581,7 +587,7 @@ export class AgorExecutor {
       }),
     ]);
     if (deadline) clearTimeout(deadline);
-    markSdkHealthAbort(this.abortController);
+    if (!this.abortController.signal.aborted) markSdkHealthAbort(this.abortController);
     if (!acknowledged) {
       this.heartbeat?.stop();
       this.heartbeat = null;
@@ -608,7 +614,9 @@ export class AgorExecutor {
     );
     // Mark BEFORE abort: provider cancellation results must not race a STOPPED
     // patch against the coordinator's failure/explicit-user-Stop semantics.
-    markCoordinatorTerminationAbort(this.abortController);
+    if (!this.abortController.signal.aborted) {
+      markAgorAbortCause(this.abortController, 'executor_interrupted');
+    }
     this.watchdog?.stop();
     this.watchdog = null;
     this.abortController.abort();

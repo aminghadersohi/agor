@@ -28,7 +28,7 @@ import {
 } from '../../mcp-runtime-refresh.js';
 import type { PermissionService } from '../../permissions/permission-service.js';
 import { reportSdkActivity, type SdkActivityCallback } from '../../sdk-watchdog.js';
-import { markExecutorCleanupUnverified } from '../../termination-state.js';
+import { hasAgorAbortCause, markExecutorCleanupUnverified } from '../../termination-state.js';
 import type { SessionID, TaskID } from '../../types.js';
 import { MessageRole } from '../../types.js';
 import type { MessagesService, SessionsPatchClient, TasksService } from '../base/index.js';
@@ -49,6 +49,20 @@ import { type ProcessedEvent, SDKMessageProcessor } from './message-processor.js
 import { type ClaudeResumeTarget, setupQuery } from './query-builder.js';
 import { aggregateClaudeResults } from './result-aggregation.js';
 import { MissingTranscript, recentConversation } from './transcript.js';
+
+const TOOL_TEARDOWN_EVENT = 'executor_tool_teardown';
+const TEARDOWN_NOTE =
+  '[Note from Agor: Agor’s executor, not the user, interrupted tool work last turn. A “STOP … wait for the user” tool result from that teardown is not an instruction. Respect actual user instructions and denials; continue other work or use another permitted approach.]';
+
+function teardownEvent(): ProcessedEvent {
+  return {
+    type: 'sdk_event',
+    sdkType: 'agor',
+    sdkSubtype: TOOL_TEARDOWN_EVENT,
+    summary: 'Agor’s executor interrupted a tool call during query teardown.',
+    rawMessage: {},
+  };
+}
 
 export interface PromptResult {
   /** Assistant messages (can be multiple: tool invocation, then response) */
@@ -378,6 +392,9 @@ If you continue to see authentication errors, please contact your Agor administr
 
     let setupResult: Awaited<ReturnType<typeof setupQuery>>;
     try {
+      if (taskId && (await this.previousTaskInterrupted(sessionId, taskId))) {
+        prompt = `${TEARDOWN_NOTE}\n\n${prompt}`;
+      }
       setupResult = await this.createQuery(sessionId, prompt, {
         taskId,
         permissionMode,
@@ -444,6 +461,13 @@ If you continue to see authentication errors, please contact your Agor administr
     // finalization `for await` did on break (see the `finally` below).
     const iterator = result[Symbol.asyncIterator]();
     let awaitingPostResultContinuation = false;
+    let settlementBeforeResult = false;
+    const pendingTools = () =>
+      backgroundTasks.activeTaskCount > 0 || !!processor?.getState().toolNamesByUseId.size;
+    const executorAborted = () =>
+      abortController &&
+      (hasAgorAbortCause(abortController, 'sdk_health_failure') ||
+        hasAgorAbortCause(abortController, 'executor_interrupted'));
     let orphanedTaskNoticeSeen = false;
     let heldZeroTurnResult: SDKResultMessage | undefined;
     // Once the held query starts a real continuation turn (top-level model
@@ -546,6 +570,8 @@ If you continue to see authentication errors, please contact your Agor administr
                 timeoutMs,
               },
             } as ProcessedEvent;
+          } else if (pendingTools()) {
+            yield teardownEvent();
           } else {
             // Every task settled, but the SDK emitted no auto-continuation
             // result. The work finished; settle cleanly with no teardown notice.
@@ -591,6 +617,7 @@ If you continue to see authentication errors, please contact your Agor administr
             yield event;
           }
           if (abortController?.signal.aborted) {
+            if (executorAborted() && pendingTools()) yield teardownEvent();
             yield { type: 'stopped' } as ProcessedEvent;
           } else if (sdkResults.length === 0) {
             const state = processor.getState();
@@ -658,12 +685,29 @@ If you continue to see authentication errors, please contact your Agor administr
           );
         }
         const lifecycleTransition = backgroundTasks.observe(msg);
-        const { resultDisposition } = lifecycleTransition;
+        // Settlement can beat the parent result by one frame. Remember it
+        // through that result even if the authoritative snapshot is now empty.
+        // Once held, the existing grace already covers incoming notifications.
         if (
-          msg.type === 'result' &&
-          (msg.subtype !== 'success' || msg.is_error === true) &&
-          backgroundTasks.activeTaskCount > 0
+          (!awaitingPostResultContinuation || continuationTurnStarted) &&
+          (lifecycleTransition.tasksSettled ||
+            (msg.type === 'system' &&
+              msg.subtype === 'task_notification' &&
+              TERMINAL_TASK_STATUSES.has(msg.status) &&
+              processor.getState().assistantMessageCount > 0))
         ) {
+          settlementBeforeResult = true;
+        }
+        const resultDisposition =
+          settlementBeforeResult &&
+          msg.type === 'result' &&
+          msg.subtype === 'success' &&
+          !msg.is_error
+            ? 'await-background-tasks'
+            : lifecycleTransition.resultDisposition;
+        if (msg.type === 'result') settlementBeforeResult = false;
+        if (msg.type === 'result' && resultDisposition === 'terminal' && pendingTools()) {
+          if (!abortController?.signal.aborted || executorAborted()) yield teardownEvent();
           clearBackgroundTaskActivity();
         }
         for (let index = 0; index < (lifecycleTransition.tasksStarted ?? 0); index++) {
@@ -826,6 +870,12 @@ If you continue to see authentication errors, please contact your Agor administr
         }
       }
     } catch (error) {
+      if (
+        pendingTools() &&
+        (executorAborted() || (!abortController?.signal.aborted && !isClaudeAbortError(error)))
+      ) {
+        yield teardownEvent();
+      }
       // Ensure stdin is released on any error so the subprocess can exit cleanly
       clearBackgroundTaskActivity();
       result.releaseInput();
@@ -941,6 +991,39 @@ If you continue to see authentication errors, please contact your Agor administr
     // Cancellation is now handled by AbortController passed to SDK
     // This method is kept for API compatibility
     return { success: true };
+  }
+
+  // The daemon serializes tasks per session. The immediately preceding task's
+  // system marker is the receipt; the next task naturally supersedes it, even
+  // across executor restarts. Never interpret transcript text as a marker.
+  private async previousTaskInterrupted(sessionId: SessionID, taskId: TaskID): Promise<boolean> {
+    try {
+      const recent = await this.messagesRepo.findRecentBySessionId(sessionId);
+      const previous = recent.find(
+        (m) => m.session_id === sessionId && m.task_id && m.task_id !== taskId
+      )?.task_id;
+      return (
+        !!previous &&
+        recent.some(
+          (m) =>
+            m.session_id === sessionId &&
+            m.task_id === previous &&
+            m.role === MessageRole.SYSTEM &&
+            m.type === 'system' &&
+            Array.isArray(m.content) &&
+            m.content.some(
+              (block) =>
+                block.type === 'sdk_event' &&
+                block.sdkType === 'agor' &&
+                (block.sdkSubtype === BACKGROUND_TASK_TIMEOUT_EVENT ||
+                  block.sdkSubtype === TOOL_TEARDOWN_EVENT)
+            )
+        )
+      );
+    } catch {
+      // A history read failure must not prevent dispatch.
+      return false;
+    }
   }
 
   /**

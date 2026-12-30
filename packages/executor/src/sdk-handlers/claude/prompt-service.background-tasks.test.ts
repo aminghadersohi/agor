@@ -1,13 +1,13 @@
 import { SAFE_ZERO_TURN_PROVIDER_RESULT_MESSAGE } from '@agor/core';
 import type { SDKMessage } from '@agor/core/sdk';
-import type { SessionID } from '@agor/core/types';
+import type { SessionID, TaskID } from '@agor/core/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./query-builder.js', () => ({
   setupQuery: vi.fn(),
 }));
 
-import { isExecutorCleanupUnverified } from '../../termination-state.js';
+import { isExecutorCleanupUnverified, markAgorAbortCause } from '../../termination-state.js';
 import { ClaudePromptService } from './prompt-service.js';
 import { setupQuery } from './query-builder.js';
 
@@ -145,9 +145,9 @@ function fakeQuery(
   };
 }
 
-function service() {
+function service(messages = {}) {
   return new ClaudePromptService(
-    {} as never,
+    messages as never,
     {
       findById: vi.fn().mockResolvedValue({
         session_id: sessionId,
@@ -928,61 +928,73 @@ describe('ClaudePromptService background task query lifetime', () => {
     }
   });
 
-  it('does not interrupt a silent tool call inside the continuation turn', async () => {
-    // Regression: the agent launched a background task and ended its turn; the
-    // task settled and the SDK woke the continuation turn, which started a tool
-    // call that stayed silent longer than the post-result grace (e.g. a long
-    // render). The grace must not interrupt a continuation that has
-    // already begun.
-    vi.useFakeTimers();
-    try {
-      let finishTool = () => {};
-      const toolFinished = new Promise<void>((resolve) => {
-        finishTool = resolve;
-      });
-      const query = fakeQuery(async function* () {
-        yield taskStarted('task-1');
-        yield sdkResult('parent-result');
-        yield taskCompleted('task-1');
-        yield assistantToolUse('render-1');
-        // The tool runs silently, far past the grace.
-        await toolFinished;
-        yield toolResult('render-1');
-        yield sdkResult('continuation-result');
-      });
-      vi.mocked(setupQuery).mockResolvedValue({
-        query: query as never,
-        resolvedModel: 'claude-sonnet-4-6',
-        getStderrMetadata: () => ({ hasStderr: false, byteLength: 0 }),
-      });
-      const events: Array<{ type: string; raw_sdk_message?: { uuid?: string } }> = [];
-      const drained = (async () => {
-        for await (const event of service().promptSessionStreaming(sessionId, 'prompt')) {
-          events.push(event);
-        }
-      })();
+  it.each(['before', 'after', 'snapshot'] as const)(
+    'does not interrupt a silent continuation tool when settlement races the result (%s)',
+    async (order) => {
+      // Regression: the agent launched a background task and ended its turn; the
+      // task settled and the SDK woke the continuation turn, which started a tool
+      // call that stayed silent longer than the post-result grace (e.g. a long
+      // render). The grace must not interrupt a continuation that has
+      // already begun.
+      vi.useFakeTimers();
+      try {
+        let finishTool = () => {};
+        const toolFinished = new Promise<void>((resolve) => {
+          finishTool = resolve;
+        });
+        const query = fakeQuery(async function* () {
+          yield taskStarted('task-1');
+          if (order === 'before') yield taskCompleted('task-1');
+          if (order === 'snapshot')
+            yield {
+              type: 'system',
+              subtype: 'background_tasks_changed',
+              tasks: [],
+            } as unknown as SDKMessage;
+          yield sdkResult('parent-result');
+          if (order !== 'before') yield taskCompleted('task-1');
+          yield assistantToolUse('render-1');
+          // The tool runs silently, far past the grace.
+          await toolFinished;
+          yield toolResult('render-1');
+          yield sdkResult('continuation-result');
+        });
+        vi.mocked(setupQuery).mockResolvedValue({
+          query: query as never,
+          resolvedModel: 'claude-sonnet-4-6',
+          getStderrMetadata: () => ({ hasStderr: false, byteLength: 0 }),
+        });
+        const events: Array<{ type: string; raw_sdk_message?: { uuid?: string } }> = [];
+        const drained = (async () => {
+          for await (const event of service().promptSessionStreaming(sessionId, 'prompt')) {
+            events.push(event);
+          }
+        })();
 
-      await vi.advanceTimersByTimeAsync(ClaudePromptService.POST_RESULT_CONTINUATION_GRACE_MS * 3);
-      expect(query.interrupt).not.toHaveBeenCalled();
-      expect(query.releaseInput).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(
+          ClaudePromptService.POST_RESULT_CONTINUATION_GRACE_MS * 3
+        );
+        expect(query.interrupt).not.toHaveBeenCalled();
+        expect(query.releaseInput).not.toHaveBeenCalled();
 
-      finishTool();
-      await vi.advanceTimersByTimeAsync(0);
-      await drained;
+        finishTool();
+        await vi.advanceTimersByTimeAsync(0);
+        await drained;
 
-      expect(query.interrupt).not.toHaveBeenCalled();
-      expect(
-        events
-          .filter((event) => event.type === 'result')
-          .map((event) => event.raw_sdk_message?.uuid)
-      ).toEqual(['parent-result', 'continuation-result']);
-      expect(query.getContextUsage).toHaveBeenCalledTimes(1);
-      expect(query.releaseInput).toHaveBeenCalledTimes(1);
-      expect(query.return).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
+        expect(query.interrupt).not.toHaveBeenCalled();
+        expect(
+          events
+            .filter((event) => event.type === 'result')
+            .map((event) => event.raw_sdk_message?.uuid)
+        ).toEqual(['parent-result', 'continuation-result']);
+        expect(query.getContextUsage).toHaveBeenCalledTimes(1);
+        expect(query.releaseInput).toHaveBeenCalledTimes(1);
+        expect(query.return).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     }
-  });
+  );
 
   const turnStartSystemFrames = [
     { type: 'system', subtype: 'status', status: 'requesting' },
@@ -1163,6 +1175,69 @@ describe('ClaudePromptService background task query lifetime', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(['sdk_health_failure', 'executor_interrupted', 'coordinator_termination'] as const)(
+    'records in-flight tool teardown for executor aborts only (%s)',
+    async (cause) => {
+      const controller = new AbortController();
+      const query = fakeQuery(async function* () {
+        yield assistantToolUse('pending');
+        markAgorAbortCause(controller, cause);
+        controller.abort();
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      });
+      vi.mocked(setupQuery).mockResolvedValue({
+        query: query as never,
+        resolvedModel: 'claude-sonnet-4-6',
+        getStderrMetadata: () => ({ hasStderr: false, byteLength: 0 }),
+      });
+      const markers = [];
+      for await (const event of service().promptSessionStreaming(
+        sessionId,
+        'prompt',
+        undefined,
+        undefined,
+        undefined,
+        controller
+      )) {
+        if (event.type === 'sdk_event' && event.sdkType === 'agor') markers.push(event.sdkSubtype);
+      }
+      expect(markers).toEqual(
+        cause === 'coordinator_termination' ? [] : ['executor_tool_teardown']
+      );
+    }
+  );
+
+  it.each(['background_task_timeout', 'executor_tool_teardown'])(
+    'prepends %s guidance only to the next task in this session',
+    async (sdkSubtype) => {
+      const marker = {
+        session_id: sessionId,
+        task_id: 'previous',
+        role: 'system',
+        type: 'system',
+        content: [{ type: 'sdk_event', sdkType: 'agor', sdkSubtype }],
+      };
+      const history = [{ ...marker, session_id: 'unrelated-session' }];
+      const run = async (id: string) => {
+        vi.mocked(setupQuery).mockResolvedValue({
+          query: fakeQuery([sdkResult(id)]) as never,
+          resolvedModel: 'claude-sonnet-4-6',
+          getStderrMetadata: () => ({ hasStderr: false, byteLength: 0 }),
+        });
+        const instance = service({ findRecentBySessionId: async () => history });
+        for await (const _ of instance.promptSessionStreaming(sessionId, 'prompt', id as TaskID)) {
+          /* drain */
+        }
+        return vi.mocked(setupQuery).mock.calls.at(-1)?.[1];
+      };
+      expect(await run('unrelated')).toBe('prompt');
+      history.unshift(marker);
+      history.unshift({ ...marker, role: 'user', type: 'user', task_id: 'next', content: [] });
+      expect(await run('next')).toMatch(/^\[Note from Agor: .*not the user.*\]\n\nprompt$/);
+      expect(await run('later')).toBe('prompt');
+    }
+  );
 
   it('releases input and balances watchdog activity when cancellation interrupts a task', async () => {
     const query = fakeQuery(async function* () {
