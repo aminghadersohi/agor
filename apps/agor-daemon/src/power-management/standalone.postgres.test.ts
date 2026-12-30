@@ -1,5 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer, type Socket } from 'node:net';
 import {
   type ResolvedPowerManagementConfig,
   resolvePowerManagementConfig,
@@ -803,6 +804,33 @@ describe.skipIf(!url || process.env.AGOR_DB_DIALECT !== 'postgresql')(
       } finally {
         await c.stop();
         await c.closeOwnership();
+      }
+    });
+
+    it('settles a reacquire against a half-open server instead of hanging', async () => {
+      const s = await seed();
+      const owner = await acquire(s.tenant);
+      // Accepts TCP and never answers: what a server stuck mid-restart looks like.
+      const sockets = new Set<Socket>();
+      const silent = createServer((socket) => {
+        sockets.add(socket);
+      });
+      await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+      const port = (silent.address() as { port: number }).port;
+      const silentUrl = new URL(url!);
+      silentUrl.hostname = '127.0.0.1';
+      silentUrl.port = String(port);
+      try {
+        const error = await StandalonePowerOwner.reacquire(silentUrl.href, HOST_A, owner, {
+          deadlineMs: 300,
+        }).catch((e: unknown) => e);
+        expect(error).toMatchObject({
+          name: 'StandalonePowerOwnershipError',
+          reason: 'unavailable',
+        });
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>((resolve) => silent.close(() => resolve()));
       }
     });
 

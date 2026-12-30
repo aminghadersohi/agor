@@ -17,6 +17,8 @@ export const STANDALONE_POWER_OWNER_LOCK_FAMILY = 0x41475057;
 export const STANDALONE_POWER_OWNER_NAMESPACE = 'standalone_power_owner';
 export const STANDALONE_POWER_OWNER_KEY = 'binding';
 const REFRESH_TIMEOUT_MS = 5_000;
+/** Below the daemon's per-step reacquire bound, so a step observes the settlement. */
+const REACQUIRE_DEADLINE_MS = 15_000;
 interface Binding {
   version: 1;
   host: string;
@@ -131,17 +133,25 @@ export class StandalonePowerOwner {
   static async reacquire(
     url: string,
     hostId: string,
-    previous: StandalonePowerOwner
+    previous: StandalonePowerOwner,
+    options: { deadlineMs?: number } = {}
   ): Promise<StandalonePowerOwner> {
     await previous.close();
-    return StandalonePowerOwner.acquireBinding(url, previous.tenantId, hostId, previous.binding);
+    return StandalonePowerOwner.acquireBinding(
+      url,
+      previous.tenantId,
+      hostId,
+      previous.binding,
+      options.deadlineMs ?? REACQUIRE_DEADLINE_MS
+    );
   }
 
   private static async acquireBinding(
     url: string,
     tenantId: string,
     hostId: string,
-    expected?: Binding
+    expected?: Binding,
+    deadlineMs?: number
   ): Promise<StandalonePowerOwner> {
     // The only connection is the reserved authority backend. postgres.js never
     // settles a query issued on a reserved connection after its socket closed,
@@ -149,6 +159,16 @@ export class StandalonePowerOwner {
     // recovery, terminated backend); refresh() never has to probe a dead socket.
     let built: StandalonePowerOwner | undefined;
     let closed = false;
+    // Every attempt must settle. postgres.js never settles a query issued on a
+    // reserved connection whose socket closed mid-acquisition (e.g. PostgreSQL
+    // restarting between two statements), and a half-open socket never closes.
+    // Reacquisition is additionally bounded so the caller can safely keep a
+    // single outstanding attempt.
+    let rejectInterrupted!: (error: Error) => void;
+    const interrupted = new Promise<never>((_, reject) => {
+      rejectInterrupted = reject;
+    });
+    interrupted.catch(() => undefined);
     const client = postgres(url, {
       max: 1,
       idle_timeout: 0,
@@ -157,10 +177,50 @@ export class StandalonePowerOwner {
       connection: { statement_timeout: 10000, idle_in_transaction_session_timeout: 15000 },
       onclose: () => {
         closed = true;
+        rejectInterrupted(new StandalonePowerOwnershipError('unavailable'));
         built?.markLost();
       },
     });
+    let deadline: NodeJS.Timeout | undefined;
+    if (deadlineMs !== undefined) {
+      deadline = setTimeout(
+        () => rejectInterrupted(new StandalonePowerOwnershipError('unavailable')),
+        deadlineMs
+      );
+      deadline.unref?.();
+    }
+    const attempt = StandalonePowerOwner.runAcquisition(
+      client,
+      tenantId,
+      hostId,
+      expected,
+      (owner) => {
+        built = owner;
+        if (closed) owner.markLost();
+      }
+    );
+    // If interruption wins, the abandoned attempt may still settle later.
+    attempt.catch(() => undefined);
     try {
+      return await Promise.race([attempt, interrupted]);
+    } catch (error) {
+      await client.end({ timeout: 0 });
+      throw error instanceof StandalonePowerOwnershipError
+        ? error
+        : new StandalonePowerOwnershipError('unavailable');
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
+  }
+
+  private static async runAcquisition(
+    client: ReturnType<typeof postgres>,
+    tenantId: string,
+    hostId: string,
+    expected: Binding | undefined,
+    onBuilt: (owner: StandalonePowerOwner) => void
+  ): Promise<StandalonePowerOwner> {
+    {
       const connection = await client.reserve();
       const [role] =
         await connection`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`;
@@ -221,14 +281,8 @@ export class StandalonePowerOwner {
         await connection`SELECT pg_advisory_unlock(${STANDALONE_POWER_OWNER_LOCK_FAMILY}, hashtext(${tenantId}))`;
         return new StandalonePowerOwner(client, connection, tenantId, binding);
       });
-      built = owner;
-      if (closed) owner.markLost();
+      onBuilt(owner);
       return owner;
-    } catch (error) {
-      await client.end({ timeout: 0 });
-      throw error instanceof StandalonePowerOwnershipError
-        ? error
-        : new StandalonePowerOwnershipError('unavailable');
     }
   }
 
