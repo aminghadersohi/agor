@@ -1,5 +1,6 @@
 import type { ResolvedPowerManagementConfig } from '@agor/core/config';
 import { powerManagementSettingsFromResolved } from '@agor/core/config';
+import { boundedBackoffDelay } from '@agor/core/coordination';
 import {
   StandalonePowerOwner,
   StandalonePowerOwnershipError,
@@ -34,12 +35,66 @@ class AsyncMutex {
   }
 }
 
+/**
+ * Same-process ownership recovery. `reacquire` must only build a new owner when
+ * the durable binding still names `previous` (see StandalonePowerOwner.reacquire);
+ * a competing daemon's ownership is reported as a permanent failure.
+ */
+export interface StandalonePowerOwnershipRecovery {
+  reacquire(previous: StandalonePowerOwner): Promise<StandalonePowerOwner>;
+  /** Liveness probe cadence while owned. */
+  checkIntervalMs?: number;
+  /** Reacquisition backoff while the server is recovering. */
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  /** Bound on one reacquisition attempt; a late result is closed, never adopted. */
+  reacquireTimeoutMs?: number;
+  random?: () => number;
+}
+
+export type OwnershipSupervisionOutcome = 'owned' | 'reacquired' | 'retrying' | 'blocked' | 'idle';
+
+const DEFAULT_OWNERSHIP_CHECK_INTERVAL_MS = 5_000;
+const DEFAULT_OWNERSHIP_RETRY_BASE_DELAY_MS = 1_000;
+const DEFAULT_OWNERSHIP_RETRY_MAX_DELAY_MS = 30_000;
+const DEFAULT_OWNERSHIP_REACQUIRE_TIMEOUT_MS = 20_000;
+/** Shutdown never waits longer than this for a supervision step; late owners close themselves. */
+const OWNERSHIP_SHUTDOWN_WAIT_MS = 2_000;
+
+class OwnershipReacquireTimeout extends StandalonePowerOwnershipError {
+  constructor() {
+    super('unavailable');
+  }
+}
+
+async function settleWithin(promise: Promise<unknown> | undefined, ms: number): Promise<void> {
+  if (!promise) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    promise.catch(() => undefined),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+}
+
 export type PowerDispatchDecision =
   | { outcome: 'allowed'; wouldHold: boolean }
   | { outcome: 'held'; hold: PowerTaskHold };
 
 export class PowerPolicyController {
   private owner?: StandalonePowerOwner;
+  private ownershipRecovery?: StandalonePowerOwnershipRecovery;
+  private ownershipTimer?: NodeJS.Timeout;
+  private activeOwnershipCheck?: Promise<OwnershipSupervisionOutcome>;
+  private ownershipClosed = false;
+  private ownershipBlocked = false;
+  private ownershipRetryAttempts = 0;
+  private notifiedLostOwner?: StandalonePowerOwner;
+  private pendingReacquire?: Promise<StandalonePowerOwner>;
+  private readonly ownershipLossListeners = new Set<() => void>();
   private stateMachine: PowerPolicyStateMachine;
   private readonly mutex = new AsyncMutex();
   private readonly listeners = new Set<(transition: PowerPolicyTransition) => void>();
@@ -71,10 +126,198 @@ export class PowerPolicyController {
       } satisfies PowerManagementRuntimeSettingsView);
   }
 
-  setOwnership(owner: StandalonePowerOwner): void {
+  setOwnership(owner: StandalonePowerOwner, recovery?: StandalonePowerOwnershipRecovery): void {
     if (this.owner || !this.stopped)
       throw new Error('Host ownership may only be attached once before controller startup');
     this.owner = owner;
+    this.ownershipRecovery = recovery;
+    owner.onLost?.(() => this.notifyOwnershipLost(owner));
+  }
+
+  /**
+   * Notified once per lost authority connection. The owned standalone topology
+   * loses it exactly when PostgreSQL restarts or recovers, so the Task runtime
+   * reconciler uses this as a database-outage signal for heartbeat grace.
+   */
+  onOwnershipLost(listener: () => void): () => void {
+    this.ownershipLossListeners.add(listener);
+    return () => this.ownershipLossListeners.delete(listener);
+  }
+
+  /**
+   * One supervision step: probe the dedicated authority backend and, when this
+   * process lost it (PostgreSQL restart/crash recovery, killed backend), try to
+   * reacquire. While lost, admissions keep failing closed exactly as before;
+   * running executors and Tasks are never touched here. A competing owner, a
+   * foreign host, or a corrupt binding blocks recovery for good (operator restart).
+   */
+  async superviseOwnershipOnce(): Promise<OwnershipSupervisionOutcome> {
+    if (this.activeOwnershipCheck) return this.activeOwnershipCheck;
+    const check = this.superviseOwnership().finally(() => {
+      this.activeOwnershipCheck = undefined;
+    });
+    this.activeOwnershipCheck = check;
+    return check;
+  }
+
+  private async superviseOwnership(): Promise<OwnershipSupervisionOutcome> {
+    const recovery = this.ownershipRecovery;
+    const lost = this.owner;
+    if (!lost || !recovery || this.ownershipClosed || this.stopped) return 'idle';
+    if (this.ownershipBlocked) return 'blocked';
+    await lost.refresh();
+    if (lost.status === 'owned') {
+      this.ownershipRetryAttempts = 0;
+      return 'owned';
+    }
+    this.notifyOwnershipLost(lost);
+    let next: StandalonePowerOwner;
+    try {
+      next = await this.reacquireWithin(recovery, lost);
+    } catch (error) {
+      const failure =
+        error instanceof StandalonePowerOwnershipError
+          ? error
+          : new StandalonePowerOwnershipError('unavailable');
+      if (failure.permanent) {
+        this.ownershipBlocked = true;
+        console.error(
+          formatStructuredLog('[power-policy]', {
+            event: 'ownership_recovery_blocked',
+            reason: failure.reason,
+          })
+        );
+        return 'blocked';
+      }
+      this.ownershipRetryAttempts += 1;
+      console.warn(
+        formatStructuredLog('[power-policy]', {
+          event: 'ownership_reacquire_failed',
+          reason: failure.reason,
+          attempt: this.ownershipRetryAttempts,
+        })
+      );
+      return 'retrying';
+    }
+    // Swap under the admission fence so no claim interleaves with the replacement.
+    // Shutdown may begin while this waits on the mutex, so decide only once held.
+    const release = await this.mutex.acquire();
+    let adopted = false;
+    try {
+      if (!this.ownershipClosed && !this.stopped && this.owner === lost) {
+        this.owner = next;
+        adopted = true;
+        next.onLost?.(() => this.notifyOwnershipLost(next));
+      }
+    } finally {
+      release();
+    }
+    if (!adopted) {
+      // Shutdown (or another replacement) won the race; never keep a stray owner.
+      await next.close().catch(() => undefined);
+      return 'idle';
+    }
+    const attempts = this.ownershipRetryAttempts;
+    this.ownershipRetryAttempts = 0;
+    console.info(
+      formatStructuredLog('[power-policy]', { event: 'ownership_reacquired', attempts })
+    );
+    return 'reacquired';
+  }
+
+  private async reacquireWithin(
+    recovery: StandalonePowerOwnershipRecovery,
+    lost: StandalonePowerOwner
+  ): Promise<StandalonePowerOwner> {
+    // At most one attempt is ever outstanding. A timed-out attempt keeps running
+    // and the next step awaits that same attempt: a second, overlapping attempt
+    // would see the first one's fresh binding as `superseded` and block forever.
+    let pending = this.pendingReacquire;
+    if (!pending) {
+      const attempt = recovery.reacquire(lost);
+      pending = attempt;
+      this.pendingReacquire = attempt;
+      void attempt.then(
+        () => undefined,
+        () => {
+          if (this.pendingReacquire === attempt) this.pendingReacquire = undefined;
+        }
+      );
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const next = await Promise.race([
+        pending,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new OwnershipReacquireTimeout()),
+            recovery.reacquireTimeoutMs ?? DEFAULT_OWNERSHIP_REACQUIRE_TIMEOUT_MS
+          );
+          timer.unref?.();
+        }),
+      ]);
+      // The caller now owns the result: adopt it or close it.
+      if (this.pendingReacquire === pending) this.pendingReacquire = undefined;
+      return next;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Close whatever an unadopted (timed-out) attempt eventually builds. */
+  private abandonPendingReacquire(): void {
+    const pending = this.pendingReacquire;
+    this.pendingReacquire = undefined;
+    void pending?.then(
+      (late) => late.close().catch(() => undefined),
+      () => undefined
+    );
+  }
+
+  private notifyOwnershipLost(lost: StandalonePowerOwner): void {
+    if (this.notifiedLostOwner === lost) return;
+    this.notifiedLostOwner = lost;
+    for (const listener of this.ownershipLossListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener never decides ownership.
+      }
+    }
+  }
+
+  private scheduleOwnershipCheck(delayMs: number): void {
+    if (this.stopped || this.ownershipClosed || !this.ownershipRecovery || !this.owner) return;
+    if (this.ownershipTimer) clearTimeout(this.ownershipTimer);
+    this.ownershipTimer = setTimeout(() => {
+      this.ownershipTimer = undefined;
+      void this.superviseOwnershipOnce()
+        .catch(() => 'retrying' as const)
+        .then((outcome) => {
+          if (outcome === 'blocked' || outcome === 'idle') return;
+          this.scheduleOwnershipCheck(
+            outcome === 'retrying' ? this.ownershipRetryDelay() : this.ownershipCheckInterval()
+          );
+        });
+    }, delayMs);
+    this.ownershipTimer.unref?.();
+  }
+
+  private ownershipCheckInterval(): number {
+    return this.ownershipRecovery?.checkIntervalMs ?? DEFAULT_OWNERSHIP_CHECK_INTERVAL_MS;
+  }
+
+  private ownershipRetryDelay(): number {
+    const recovery = this.ownershipRecovery;
+    return boundedBackoffDelay(
+      Math.max(0, this.ownershipRetryAttempts - 1),
+      {
+        baseDelayMs: recovery?.retryBaseDelayMs ?? DEFAULT_OWNERSHIP_RETRY_BASE_DELAY_MS,
+        maxDelayMs: recovery?.retryMaxDelayMs ?? DEFAULT_OWNERSHIP_RETRY_MAX_DELAY_MS,
+        jitterRatio: 0.2,
+      },
+      (recovery?.random ?? Math.random)()
+    );
   }
 
   async assertOwnershipInTransaction(
@@ -87,6 +330,11 @@ export class PowerPolicyController {
     await this.owner?.refresh();
   }
   async closeOwnership(): Promise<void> {
+    this.ownershipClosed = true;
+    if (this.ownershipTimer) clearTimeout(this.ownershipTimer);
+    this.ownershipTimer = undefined;
+    await settleWithin(this.activeOwnershipCheck, OWNERSHIP_SHUTDOWN_WAIT_MS);
+    this.abandonPendingReacquire();
     await this.owner?.close();
   }
 
@@ -142,11 +390,18 @@ export class PowerPolicyController {
     this.stopped = false;
     this.draining = false;
     this.schedulePoll(0);
+    this.scheduleOwnershipCheck(this.ownershipCheckInterval());
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
     this.owner?.stopAdmissions();
+    if (this.ownershipTimer) clearTimeout(this.ownershipTimer);
+    this.ownershipTimer = undefined;
+    // An in-flight reacquisition observes `stopped` under the mutex and closes
+    // what it built; shutdown waits only briefly for it.
+    await settleWithin(this.activeOwnershipCheck, OWNERSHIP_SHUTDOWN_WAIT_MS);
+    this.abandonPendingReacquire();
     if (this.config.mode !== 'off') this.draining = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;

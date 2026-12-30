@@ -6,6 +6,7 @@ import {
   jitterDelay,
 } from '@agor/core/coordination';
 import {
+  isTransientDbConnectionError,
   runWithSystemDatabaseScope,
   runWithTenantContext,
   runWithTenantDatabaseScope,
@@ -91,6 +92,10 @@ export class TaskRuntimeReconciler {
   private readonly discoveryCursors: Partial<
     Record<RuntimeCandidateKind, TaskRuntimeDiscoveryCursor>
   > = {};
+  /** Discovery failed (database unreachable/recovering) and has not succeeded since. */
+  private databaseOutageObserved = false;
+  /** Process-local wall clock before which stale-heartbeat discovery stays suspended. */
+  private heartbeatGraceUntilMs = 0;
 
   constructor(private readonly options: TaskRuntimeReconcilerOptions) {
     this.scanBatchSize = options.scanBatchSize ?? DEFAULT_SCAN_BATCH_SIZE;
@@ -160,7 +165,47 @@ export class TaskRuntimeReconciler {
     this.schedule(delay);
   }
 
-  private async discoverCandidates(): Promise<RuntimeCandidate[]> {
+  private nowMs(): number {
+    return (this.options.now?.() ?? new Date()).getTime();
+  }
+
+  /**
+   * Executor heartbeats are written through this daemon's database. While the
+   * database is unreachable (e.g. PostgreSQL crash recovery), every live
+   * executor's heartbeat ages through no fault of its own. After discovery
+   * fails, suspend stale-heartbeat termination until one full stale window has
+   * passed since discovery succeeded again, so live executors can land a fresh
+   * heartbeat first. Dead executors are still reaped one window later.
+   */
+  private heartbeatDiscoverySuspended(): boolean {
+    return this.databaseOutageObserved || this.nowMs() < this.heartbeatGraceUntilMs;
+  }
+
+  /**
+   * External evidence that the database connection dropped (the owned standalone
+   * topology's authority connection). Covers outages that fit between two idle
+   * discovery scans.
+   */
+  noteDatabaseOutage(): void {
+    this.databaseOutageObserved = true;
+  }
+
+  private noteDiscoverySucceeded(): void {
+    if (!this.databaseOutageObserved) return;
+    this.databaseOutageObserved = false;
+    if (!this.options.config.enabled) return;
+    // Never extend an active grace: flapping connectivity cannot postpone
+    // reaping indefinitely; each window is granted from its first recovery.
+    if (this.nowMs() < this.heartbeatGraceUntilMs) return;
+    this.heartbeatGraceUntilMs = this.nowMs() + this.options.config.stale_after_ms;
+    console.info(
+      `[distributed-work.task-runtime] event=database_recovered` +
+        ` instance_id=${JSON.stringify(this.options.workIdentity.instanceId)}` +
+        ` heartbeat_grace_ms=${this.options.config.stale_after_ms}`
+    );
+  }
+
+  private async discoverCandidates(suspendHeartbeat: boolean): Promise<RuntimeCandidate[]> {
     const discover = async (tenantId?: TenantID | string) => {
       const repo = new TaskRepository(this.options.db);
       const now = this.options.now?.();
@@ -182,13 +227,15 @@ export class TaskRuntimeReconciler {
         discoveryOptions('dispatch_timeout')
       );
       advanceCursor('dispatch_timeout', dispatch);
-      const heartbeat = this.options.config.enabled
-        ? await repo.findStaleHeartbeatRefs(
-            this.options.config.stale_after_ms,
-            discoveryOptions('heartbeat_stale')
-          )
-        : [];
-      advanceCursor('heartbeat_stale', heartbeat);
+      // A suspended scan leaves the heartbeat cursor untouched so no candidate is skipped.
+      const heartbeat =
+        this.options.config.enabled && !suspendHeartbeat
+          ? await repo.findStaleHeartbeatRefs(
+              this.options.config.stale_after_ms,
+              discoveryOptions('heartbeat_stale')
+            )
+          : [];
+      if (!suspendHeartbeat) advanceCursor('heartbeat_stale', heartbeat);
       // A stop claimed before a remote executor connected has no lease and no
       // guard. The repository keeps it out of the scan until the remote startup
       // deadline (database time, anchored on dispatch), so the pending request
@@ -415,7 +462,8 @@ export class TaskRuntimeReconciler {
       saturated: false,
     };
     try {
-      const candidates = await this.discoverCandidates();
+      const candidates = await this.discoverCandidates(this.heartbeatDiscoverySuspended());
+      this.noteDiscoverySucceeded();
       stats.candidates = candidates.length;
       stats.dispatchCandidates = candidates.filter((c) => c.kind === 'dispatch_timeout').length;
       stats.heartbeatCandidates = candidates.filter((c) => c.kind === 'heartbeat_stale').length;
@@ -456,6 +504,9 @@ export class TaskRuntimeReconciler {
       }
       return stats;
     } catch (error) {
+      // Only a dropped/refused connection is an outage; statement timeouts and
+      // query bugs must never suppress heartbeat reaping.
+      if (isTransientDbConnectionError(error)) this.databaseOutageObserved = true;
       console.warn(
         `[distributed-work.task-runtime] event=scan_failed instance_id=${JSON.stringify(this.options.workIdentity.instanceId)} boot_id=${JSON.stringify(this.options.workIdentity.bootId)} error=${JSON.stringify(error instanceof Error ? error.name : 'unknown')}`
       );
