@@ -1,6 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { generateId } from '@agor/core';
 import type { SDKMessage } from '@agor/core/sdk';
-import type { SessionID } from '@agor/core/types';
+import type { PromptOrigin, SessionID } from '@agor/core/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageRole } from '../../types.js';
 import { classifyClaudeResultFailure, MESSAGES } from './claude-error.js';
@@ -11,6 +14,7 @@ import {
   SAVED_CONVERSATION_NOT_FOUND_NOTICE,
 } from './prompt-service.js';
 import { setupQuery } from './query-builder.js';
+import { checkTranscript } from './transcript.js';
 
 vi.mock('./query-builder.js', () => ({ setupQuery: vi.fn() }));
 
@@ -71,7 +75,7 @@ function freshTurn(): SDKMessage[] {
   ] as unknown as SDKMessage[];
 }
 
-function query(messages: SDKMessage[], resumeTarget?: unknown) {
+function query(messages: SDKMessage[], resumeTarget?: unknown, diagnostic?: string) {
   const iterator = (async function* () {
     yield* messages;
   })();
@@ -85,7 +89,7 @@ function query(messages: SDKMessage[], resumeTarget?: unknown) {
       return: vi.fn(async (value?: unknown) => iterator.return(value as never)),
     },
     resolvedModel: 'claude',
-    getStderrMetadata: () => ({ hasStderr: true, byteLength: 64 }),
+    getStderrMetadata: () => ({ hasStderr: true, byteLength: 64, diagnostic }),
     resumeTarget,
   } as never;
 }
@@ -107,6 +111,89 @@ describe('Claude resume/fork of a missing transcript', () => {
     expect(processor.getState().capturedAgentSessionId).toBeUndefined();
   });
 
+  it('checks the execution home, replaces the dead id and quotes only this session', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'agor-transcript-'));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', home);
+    try {
+      const sessions = { findById: vi.fn().mockResolvedValue({}), update: vi.fn() };
+      const row = { session_id: sessionId, type: 'user', role: 'user', content: 'remember this' };
+      const messages = {
+        findRecentBySessionId: vi.fn().mockResolvedValue([
+          { ...row, session_id: generateId(), content: 'other tenant' },
+          {
+            ...row,
+            type: 'assistant',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'answer' }],
+          },
+          row,
+        ]),
+      };
+      const service = new ClaudePromptService(messages as never, sessions as never);
+      vi.mocked(setupQuery)
+        .mockImplementationOnce(async () => {
+          await checkTranscript('/my_repo/a.b', PARENT_SDK_ID);
+          throw new Error('expected missing transcript');
+        })
+        .mockResolvedValueOnce(query(freshTurn()));
+      await drain(service, new AbortController(), undefined, { kind: 'human' });
+      expect(vi.mocked(setupQuery).mock.calls[0][3]?.promptOrigin).toEqual({ kind: 'human' });
+      expect(vi.mocked(setupQuery).mock.calls[1][3]?.promptOrigin).toBeUndefined();
+      expect(sessions.update.mock.calls.map(([, patch]) => patch.sdk_session_id)).toEqual([
+        null,
+        FRESH_SDK_ID,
+      ]);
+      const prompt = vi.mocked(setupQuery).mock.calls[1][1];
+      expect(prompt).toMatch(/expired.*remember this.*answer/s);
+      expect(prompt).not.toContain('other tenant');
+      expect(prompt).toMatch(/continue$/);
+      const dir = join(home, 'projects', '-my-repo-a-b');
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, PARENT_SDK_ID + '.jsonl'), '{}');
+      await expect(checkTranscript('/my_repo/a.b', PARENT_SDK_ID)).resolves.toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it.each([0, 1])(
+    'only recovers a stderr-only missing conversation before any turns (%i)',
+    async (num_turns) => {
+      const service = new ClaudePromptService(
+        {} as never,
+        { findById: vi.fn(), update: vi.fn() } as never
+      );
+      service.logger = { error: vi.fn() };
+      const result = { ...missingTranscriptResult(), errors: [], num_turns } as SDKMessage;
+      vi.mocked(setupQuery)
+        .mockResolvedValueOnce(
+          query(
+            [result],
+            { sdkSessionId: PARENT_SDK_ID, cwd: '/repo' },
+            'No conversation found with session ID: ' + PARENT_SDK_ID
+          )
+        )
+        .mockResolvedValueOnce(query(freshTurn()));
+      await drain(service, new AbortController());
+      expect(setupQuery).toHaveBeenCalledTimes(num_turns ? 1 : 2);
+    }
+  );
+
+  it('passes a safe stderr diagnosis to the task failure', async () => {
+    const service = new ClaudePromptService({} as never, { findById: vi.fn() } as never);
+    service.logger = { error: vi.fn() };
+    vi.mocked(setupQuery).mockResolvedValueOnce(
+      query(
+        [{ ...missingTranscriptResult(), errors: [] } as SDKMessage],
+        undefined,
+        'Invalid API key'
+      )
+    );
+    const events = await drain(service, new AbortController());
+    expect(events.find((e) => e.type === 'result')?.failure?.message).toBe('Invalid API key');
+  });
+
   it('starts a fork clean with a notice instead of storing a phantom session id', async () => {
     const sessions = {
       // Fork on its first prompt: no SDK session of its own yet.
@@ -116,7 +203,9 @@ describe('Claude resume/fork of a missing transcript', () => {
     const promptService = new ClaudePromptService({} as never, sessions as never);
     promptService.logger = { error: vi.fn() };
     vi.mocked(setupQuery)
-      .mockResolvedValueOnce(query([missingTranscriptResult()]))
+      .mockResolvedValueOnce(
+        query([missingTranscriptResult()], { sdkSessionId: PARENT_SDK_ID, cwd: '/repo' })
+      )
       .mockResolvedValueOnce(query(freshTurn()));
 
     const events: ProcessedEvent[] = [];
@@ -158,7 +247,7 @@ describe('Claude resume/fork of a missing transcript', () => {
     const abortController = new AbortController();
     vi.mocked(setupQuery).mockImplementationOnce(async () => {
       abortController.abort();
-      return query([missingTranscriptResult()]);
+      return query([missingTranscriptResult()], { sdkSessionId: PARENT_SDK_ID, cwd: '/repo' });
     });
 
     const events = await drain(promptService, abortController);
@@ -179,7 +268,9 @@ describe('Claude resume/fork of a missing transcript', () => {
     const promptService = new ClaudePromptService({} as never, sessions as never);
     promptService.logger = { error: vi.fn() };
     vi.mocked(setupQuery)
-      .mockResolvedValueOnce(query([missingTranscriptResult()]))
+      .mockResolvedValueOnce(
+        query([missingTranscriptResult()], { sdkSessionId: PARENT_SDK_ID, cwd: '/repo' })
+      )
       .mockResolvedValueOnce(query(freshTurn()));
 
     const events = await drain(promptService, abortController);
@@ -198,7 +289,9 @@ describe('Claude resume/fork of a missing transcript', () => {
     const promptService = new ClaudePromptService({} as never, sessions as never);
     promptService.logger = { error: vi.fn() };
     vi.mocked(setupQuery)
-      .mockResolvedValueOnce(query([missingTranscriptResult()]))
+      .mockResolvedValueOnce(
+        query([missingTranscriptResult()], { sdkSessionId: PARENT_SDK_ID, cwd: '/repo' })
+      )
       .mockResolvedValueOnce(query(freshTurn()));
 
     // The consumer persists each event before pulling the next; Stop lands then.
@@ -251,7 +344,8 @@ describe('Claude resume/fork of a missing transcript', () => {
 async function drain(
   promptService: ClaudePromptService,
   abortController: AbortController,
-  onEvent?: (event: ProcessedEvent) => void
+  onEvent?: (event: ProcessedEvent) => void,
+  promptOrigin?: PromptOrigin
 ): Promise<ProcessedEvent[]> {
   const events: ProcessedEvent[] = [];
   for await (const event of promptService.promptSessionStreaming(
@@ -260,7 +354,9 @@ async function drain(
     undefined,
     undefined,
     undefined,
-    abortController
+    abortController,
+    undefined,
+    promptOrigin
   )) {
     events.push(event);
     onEvent?.(event);

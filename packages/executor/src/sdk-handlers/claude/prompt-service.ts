@@ -48,6 +48,7 @@ import {
 import { type ProcessedEvent, SDKMessageProcessor } from './message-processor.js';
 import { type ClaudeResumeTarget, setupQuery } from './query-builder.js';
 import { aggregateClaudeResults } from './result-aggregation.js';
+import { MissingTranscript, recentConversation } from './transcript.js';
 
 export interface PromptResult {
   /** Assistant messages (can be multiple: tool invocation, then response) */
@@ -73,7 +74,7 @@ export interface PromptResult {
 
 /** Shown to the user and the model when a resume or fork falls back to a clean start. */
 export const SAVED_CONVERSATION_NOT_FOUND_NOTICE =
-  'The saved Claude Code conversation for this session could not be found, so this prompt started a new conversation without the earlier history.';
+  'The earlier Claude Code transcript expired or is unavailable. This prompt started a new conversation.';
 
 /**
  * Warning for a resume or fork whose transcript the CLI could not find. It names
@@ -238,20 +239,33 @@ If you continue to see authentication errors, please contact your Agor administr
     };
     let transcriptMissing = false;
     let resumeTarget: ClaudeResumeTarget | undefined;
-    for await (const event of this.promptSessionEvents(sessionId, prompt, {
-      ...options,
-      resume: true,
-      onResumeTarget: (target) => {
-        resumeTarget = target;
-      },
-    })) {
-      // The CLI refused to resume (or fork from) a conversation whose transcript
-      // is gone. Retrying the same resume can never succeed, so start clean once.
-      if (event.type === 'result' && event.failure?.category === 'session_not_found') {
-        transcriptMissing = true;
-        continue;
+    try {
+      for await (const event of this.promptSessionEvents(sessionId, prompt, {
+        ...options,
+        resume: true,
+        onResumeTarget: (target) => {
+          resumeTarget = target;
+        },
+      })) {
+        // The CLI refused to resume (or fork from) a conversation whose transcript
+        // is gone. Retrying the same resume can never succeed, so start clean once.
+        if (
+          event.type === 'result' &&
+          resumeTarget &&
+          event.failure?.category === 'session_not_found' &&
+          projectClaudeResultResponse(event.raw_sdk_message)?.subtype ===
+            'error_during_execution' &&
+          projectClaudeResultResponse(event.raw_sdk_message)?.num_turns === 0
+        ) {
+          transcriptMissing = true;
+          continue;
+        }
+        yield event;
       }
-      yield event;
+    } catch (error) {
+      if (!(error instanceof MissingTranscript)) throw error;
+      transcriptMissing = true;
+      resumeTarget = error.target;
     }
     if (!transcriptMissing) return;
     // Stop can land during any await before the restart (including while the
@@ -265,6 +279,7 @@ If you continue to see authentication errors, please contact your Agor administr
     console.warn(describeMissingTranscript(sessionId, resumeTarget));
     // Drop the dead id so this and later prompts start from the new conversation.
     await this.sessionsRepo?.update(sessionId, { sdk_session_id: null });
+    const recap = await recentConversation(this.messagesRepo, sessionId, taskId);
     if (stopped()) {
       yield { type: 'stopped' };
       return;
@@ -282,8 +297,10 @@ If you continue to see authentication errors, please contact your Agor administr
     }
     yield* this.promptSessionEvents(
       sessionId,
-      `[Agor notice: ${SAVED_CONVERSATION_NOT_FOUND_NOTICE}]\n\n${prompt}`,
-      { ...options, resume: false }
+      `[Agor notice: ${SAVED_CONVERSATION_NOT_FOUND_NOTICE}]\n\n${recap}${prompt}`,
+      // This synthesized message mixes history from multiple authors. Never
+      // attribute it to the current human or gateway at SDK trust gates.
+      { ...options, resume: false, promptOrigin: undefined }
     );
   }
 
@@ -369,6 +386,7 @@ If you continue to see authentication errors, please contact your Agor administr
         promptOrigin,
       });
     } catch (error) {
+      if (error instanceof MissingTranscript) throw error;
       if (isClaudeAbortError(error)) {
         yield { type: 'stopped' };
         return;
@@ -709,6 +727,21 @@ If you continue to see authentication errors, please contact your Agor administr
             const state = processor.getState();
             if (event.failure || !safeResult || state.assistantMessageCount === 0) {
               const stderr = getStderrMetadata();
+              if (
+                stderr.diagnostic &&
+                event.failure?.category === 'unknown' &&
+                safeResult?.subtype === 'error_during_execution' &&
+                safeResult.num_turns === 0 &&
+                state.assistantMessageCount === 0 &&
+                !state.hasTextDeltas
+              ) {
+                event.failure = new ClaudeExecutionError(
+                  stderr.diagnostic.startsWith('No conversation found')
+                    ? 'session_not_found'
+                    : 'unknown',
+                  stderr.diagnostic
+                );
+              }
               // One bounded event for the diagnosis plus stream-shape evidence.
               // Keep the zero-assistant breadcrumb even for apparent success.
               logClaudeFailure(

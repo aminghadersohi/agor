@@ -973,6 +973,8 @@ describe('setupQuery - Local Settings Support', () => {
       byteLength: Buffer.byteLength(sentinel),
     });
     expect(JSON.stringify(setup.getStderrMetadata())).not.toContain(sentinel);
+    captureStderr('Invalid API key\n');
+    expect(setup.getStderrMetadata().diagnostic).toBe('Invalid API key');
   });
 
   // Pin the literal disallow list so a stray edit to the constant
@@ -1713,7 +1715,12 @@ describe('setupQuery - Local Settings Support', () => {
     // EACCES regression guard: we must NOT pass `settings` as an object, which
     // makes the CLI materialize a content-addressed /tmp/claude-settings-*.json
     // that collides across sessions/users (EACCES on open). See query-builder.ts.
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
+    const { readFile } = await import('node:fs/promises');
+    expect(JSON.parse(await readFile(callArgs.options.settings, 'utf8'))).toEqual({
+      cleanupPeriodDays: 3650,
+    });
+    expect(callArgs.options.settingSources).toEqual(['user', 'project', 'local']);
   });
 
   it('passes advisorModel [1m] through to Claude Code without translating it to a beta', async () => {
@@ -1733,7 +1740,8 @@ describe('setupQuery - Local Settings Support', () => {
 
     const callArgs = claudeQuery.mock.calls[0][0];
     expect(callArgs.options.extraArgs).toMatchObject({ advisor: 'claude-opus-4-7[1m]' });
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
+
     expect(callArgs.options.betas).toBeUndefined();
   });
 
@@ -1758,7 +1766,7 @@ describe('setupQuery - Local Settings Support', () => {
     expect(
       (callArgs.options.extraArgs as Record<string, unknown> | undefined)?.advisor
     ).toBeUndefined();
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
   });
 
   it('ignores a whitespace-only advisorModel (no --advisor, no settings)', async () => {
@@ -1780,7 +1788,7 @@ describe('setupQuery - Local Settings Support', () => {
     expect(
       (callArgs.options.extraArgs as Record<string, unknown> | undefined)?.advisor
     ).toBeUndefined();
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
   });
 });
 
