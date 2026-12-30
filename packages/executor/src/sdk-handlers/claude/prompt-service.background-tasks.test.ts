@@ -552,7 +552,11 @@ describe('ClaudePromptService background task query lifetime', () => {
       }
     );
 
-    it('does not skip a zero-turn result without a system task notification', async () => {
+    // Fork divergence: upstream ends the prompt on this zero-turn result. The
+    // fork's resume-preamble hold (#82) holds it once instead, so the next
+    // result settles the prompt, which is what live resumes need. Without a
+    // system task notification the orphan hold above stays off either way.
+    it('holds a zero-turn result after a user task notification as a resume preamble (fork #82)', async () => {
       const { events } = await silenced(() =>
         run([
           {
@@ -565,11 +569,12 @@ describe('ClaudePromptService background task query lifetime', () => {
             session_id: 'sdk-session',
           } as SDKMessage,
           zeroTurn('empty'),
-          sdkResult('must-not-consume'),
+          assistant,
+          sdkResult('real-result'),
         ])
       );
-      expect(resultIds(events)).toEqual(['empty']);
-      expect(JSON.stringify(events)).toContain(SAFE_ZERO_TURN_PROVIDER_RESULT_MESSAGE);
+      expect(resultIds(events)).toEqual(['real-result']);
+      expect(JSON.stringify(events)).not.toContain(SAFE_ZERO_TURN_PROVIDER_RESULT_MESSAGE);
     });
   });
 
