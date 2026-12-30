@@ -48,9 +48,17 @@ export interface FederationServiceOptions {
   db: TenantScopeAwareDatabase;
   local: FederationLocalReader;
   powerAdmission: () => PowerAdmissionStatus;
+  /**
+   * False on multi-tenant deployments: a tenant admin must not be able to make
+   * the shared daemon issue requests into its private network. Reads stay open.
+   */
+  outboundAllowed?: boolean;
   clientFactory?: FederationClientFactory;
   now?: () => Date;
 }
+
+export const FEDERATION_MULTI_TENANT_DISABLED_MESSAGE =
+  'LAN federation is only available on single-tenant (multi_tenancy.mode: static) deployments';
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const MAX_PROMPT_BYTES = 64 * 1024;
@@ -180,7 +188,14 @@ export class FederationService {
     return peer;
   }
 
+  private assertOutboundAllowed(): void {
+    if (this.options.outboundAllowed === false) {
+      throw new Forbidden(FEDERATION_MULTI_TENANT_DISABLED_MESSAGE);
+    }
+  }
+
   async createPeer(data: unknown, params: AuthenticatedParams): Promise<FederationPeer> {
+    this.assertOutboundAllowed();
     const input = parsePeerInput(data, 'create');
     const userId = params.user?.user_id as UserID | undefined;
     if (!userId) throw new Forbidden('Authentication required');
@@ -194,6 +209,7 @@ export class FederationService {
   }
 
   async patchPeer(peerId: string, data: unknown): Promise<FederationPeer> {
+    this.assertOutboundAllowed();
     const input = parsePeerInput(data, 'patch');
     const updated = await this.data.write(async (db) => {
       const repo = new FederationPeerRepository(db);
@@ -217,6 +233,7 @@ export class FederationService {
 
   /** Builds a client for an enabled peer. The decrypted key stays inside the client. */
   async clientFor(peerId: string): Promise<{ peer: FederationPeer; client: FederationPeerClient }> {
+    this.assertOutboundAllowed();
     const peer = await this.getPeer(peerId);
     if (!peer.enabled) throw new BadRequest(`Peer "${peer.name}" is disabled`);
     const apiKey = await this.data.read((db) => new FederationPeerRepository(db).getApiKey(peerId));

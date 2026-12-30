@@ -69,7 +69,11 @@ function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
   };
 }
 
-async function fixture(raw: Database, client: FakeClient = fakeClient()) {
+async function fixture(
+  raw: Database,
+  client: FakeClient = fakeClient(),
+  options: { outboundAllowed?: boolean } = {}
+) {
   const db = createTenantScopedDatabaseProxy(raw);
   const scoped = <T>(fn: (unit: Database) => Promise<T>) =>
     runWithTenantDatabaseScope(db, TENANT, fn);
@@ -117,6 +121,7 @@ async function fixture(raw: Database, client: FakeClient = fakeClient()) {
       getRepo: async () => seed.repo as unknown as Repo,
     },
     now: () => new Date('2026-12-30T12:00:00Z'),
+    ...options,
   });
   const params = {
     user: { user_id: seed.user.user_id as UserID, role: 'admin' },
@@ -180,6 +185,33 @@ describe('FederationService', () => {
     expect(
       await f.scoped((unit) => new FederationPeerRepository(unit).getApiKey(peer.peer_id))
     ).toBe(KEY);
+  });
+
+  dbTest('refuses outbound federation on multi-tenant deployments', async ({ db: raw }) => {
+    const client = fakeClient();
+    const f = await fixture(raw, client, { outboundAllowed: false });
+    await expect(f.addPeer()).rejects.toThrow(/single-tenant/);
+    // A row that predates the switch still cannot be probed or dispatched to.
+    const peer = await f.scoped((unit) =>
+      new FederationPeerRepository(unit).create({
+        name: 'legacy',
+        base_url: 'http://legacy.local:3030',
+        api_key: KEY,
+        created_by: f.seed.user.user_id as UserID,
+      })
+    );
+    await expect(f.run(() => f.service.testPeer(peer.peer_id))).rejects.toThrow(/single-tenant/);
+    await expect(
+      f.run(() =>
+        f.service.dispatch(
+          { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'hi' },
+          f.params
+        )
+      )
+    ).rejects.toThrow(/single-tenant/);
+    expect(f.clientFactory).not.toHaveBeenCalled();
+    // Reads stay available so an operator can still see and remove old rows.
+    expect(await f.run(() => f.service.listPeers())).toHaveLength(1);
   });
 
   dbTest('rejects duplicate peer names', async ({ db: raw }) => {

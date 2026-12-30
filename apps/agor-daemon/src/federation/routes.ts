@@ -1,4 +1,4 @@
-import type { AgorConfig } from '@agor/core/config';
+import { type AgorConfig, resolveMultiTenancyConfig } from '@agor/core/config';
 import type { TenantScopeAwareDatabase } from '@agor/core/db';
 import {
   type AuthenticatedParams,
@@ -38,6 +38,7 @@ export function registerFederationRoutes(ctx: RegisterFederationRoutesContext): 
   const service = new FederationService({
     db: ctx.db,
     powerAdmission: ctx.powerAdmission,
+    outboundAllowed: resolveMultiTenancyConfig(ctx.config).mode === 'static',
     clientFactory: ctx.clientFactory,
     local: {
       getBranch: (branchId, params) =>
