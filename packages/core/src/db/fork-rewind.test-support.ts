@@ -85,9 +85,12 @@ export async function dropTeamsAndDeletionDiscoveryObjectsPostgres(db: Database)
 
 /**
  * Restore the pre-policy schema when a disposable fixture rewinds below 9033,
- * including the later fork columns replayed after it (9036 reminder wake).
+ * including the later fork columns replayed after it (9036 reminder wake,
+ * 9037 federation tables).
  */
 export async function dropScheduleExecutionPolicyColumns(db: Database): Promise<void> {
+  await executeRaw(db, sql`DROP TABLE IF EXISTS federation_session_links`);
+  await executeRaw(db, sql`DROP TABLE IF EXISTS federation_peers`);
   // Fixtures rewound below 9018 have no reminder table at all.
   const hasWakeColumns = await executeRaw(
     db,

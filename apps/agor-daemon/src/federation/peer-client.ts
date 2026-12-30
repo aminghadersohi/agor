@@ -1,0 +1,393 @@
+import type {
+  FederationCapacity,
+  FederationErrorCode,
+  FederationLinkStatus,
+} from '@agor/core/types';
+
+/**
+ * Outbound client for one federation peer: another Agor daemon on the LAN.
+ *
+ * Everything goes through surfaces the peer already exposes to an `agor_sk_`
+ * personal API key: `GET /health`, `GET /federation/capacity`, and MCP
+ * `tools/call` on `POST /mcp` (stateless; no session handshake). The key is
+ * sent as a bearer header and never appears in errors, logs, or results.
+ */
+
+export class FederationPeerError extends Error {
+  constructor(
+    readonly code: FederationErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = 'FederationPeerError';
+  }
+}
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface FederationPeerClientOptions {
+  baseUrl: string;
+  apiKey: string;
+  fetch?: FetchLike;
+  /** Probe/poll timeout. Branch creation uses {@link branchTimeoutMs}. */
+  timeoutMs?: number;
+  branchTimeoutMs?: number;
+}
+
+export interface RemoteRepoMatch {
+  repo_id: string;
+  slug?: string;
+  remote_url?: string;
+  default_branch?: string;
+}
+
+const MAX_ERROR_DETAIL = 300;
+
+/** Bounded, single-line detail. Strips anything that looks like a personal key. */
+export function sanitizeRemoteDetail(text: string): string {
+  return text
+    .replace(/agor_sk_[A-Za-z0-9_-]+/g, 'agor_sk_[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_ERROR_DETAIL);
+}
+
+/**
+ * Canonical repository identity for matching across hosts: lowercase host plus
+ * owner/name path, so `git@github.com:Org/Repo.git` and
+ * `https://github.com/org/repo` match. Returns null for unparseable input.
+ */
+export function canonicalRepoIdentity(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  let host: string;
+  let path: string;
+  const scp = trimmed.match(/^(?:[\w.-]+@)?([\w.-]+):(?!\/\/)(.+)$/);
+  if (scp && !/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    host = scp[1];
+    path = scp[2];
+  } else {
+    try {
+      const parsed = new URL(trimmed);
+      host = parsed.hostname;
+      path = parsed.pathname;
+    } catch {
+      return null;
+    }
+  }
+  const normalizedPath = path
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
+  if (!host || !normalizedPath) return null;
+  return `${host}/${normalizedPath}`.toLowerCase();
+}
+
+/** Peer base URL: http(s) origin plus optional path, no credentials/query/fragment. */
+export function normalizePeerBaseUrl(value: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    throw new Error('Peer URL must be an absolute http(s) URL');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Peer URL must use http or https');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Peer URL must not contain credentials, a query, or a fragment');
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
+function parseJsonRpcBody(contentType: string | null, body: string): unknown {
+  if (contentType?.includes('text/event-stream')) {
+    // Streamable HTTP: the response is the last `data:` event carrying a result.
+    const events = body
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim())
+      .filter(Boolean);
+    for (let i = events.length - 1; i >= 0; i--) {
+      try {
+        const parsed = JSON.parse(events[i]) as { result?: unknown; error?: unknown };
+        if (parsed.result !== undefined || parsed.error !== undefined) return parsed;
+      } catch {
+        /* keep scanning */
+      }
+    }
+    throw new FederationPeerError('bad_response', 'Peer returned an empty MCP event stream');
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new FederationPeerError('bad_response', 'Peer returned a non-JSON MCP response');
+  }
+}
+
+const REMOTE_TASK_STATUSES: ReadonlySet<string> = new Set([
+  'queued',
+  'created',
+  'dispatching',
+  'running',
+  'stopping',
+  'awaiting_permission',
+  'awaiting_input',
+  'timed_out',
+  'completed',
+  'failed',
+  'stopped',
+]);
+
+export function toLinkStatus(remoteTaskStatus: unknown): FederationLinkStatus {
+  return typeof remoteTaskStatus === 'string' && REMOTE_TASK_STATUSES.has(remoteTaskStatus)
+    ? (remoteTaskStatus as FederationLinkStatus)
+    : 'unknown';
+}
+
+export class FederationPeerClient {
+  readonly baseUrl: string;
+  private readonly apiKey: string;
+  private readonly fetchImpl: FetchLike;
+  private readonly timeoutMs: number;
+  private readonly branchTimeoutMs: number;
+  private rpcId = 0;
+
+  constructor(options: FederationPeerClientOptions) {
+    this.baseUrl = normalizePeerBaseUrl(options.baseUrl);
+    this.apiKey = options.apiKey;
+    this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
+    this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.branchTimeoutMs = options.branchTimeoutMs ?? 180_000;
+  }
+
+  private async request(path: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        ...init,
+        headers: {
+          ...(init.headers as Record<string, string> | undefined),
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const timedOut = error instanceof Error && error.name === 'TimeoutError';
+      throw new FederationPeerError(
+        'unreachable',
+        timedOut ? 'Peer did not respond in time' : 'Peer is unreachable'
+      );
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new FederationPeerError(
+        'unauthorized',
+        'Peer rejected the API key (check it is an admin agor_sk_ key on the peer)'
+      );
+    }
+    return response;
+  }
+
+  private async getJson(path: string): Promise<unknown> {
+    const response = await this.request(
+      path,
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      this.timeoutMs
+    );
+    if (!response.ok) {
+      throw new FederationPeerError(
+        'bad_response',
+        `Peer ${path} returned HTTP ${response.status}`
+      );
+    }
+    try {
+      return await response.json();
+    } catch {
+      throw new FederationPeerError('bad_response', `Peer ${path} returned non-JSON`);
+    }
+  }
+
+  async health(): Promise<{ status?: string; version?: string }> {
+    const body = (await this.getJson('/health')) as Record<string, unknown>;
+    if (!body || typeof body !== 'object' || body.service !== 'agor-daemon') {
+      throw new FederationPeerError('bad_response', 'Peer /health is not an Agor daemon');
+    }
+    return {
+      status: typeof body.status === 'string' ? body.status : undefined,
+      version: typeof body.version === 'string' ? body.version : undefined,
+    };
+  }
+
+  async capacity(): Promise<FederationCapacity> {
+    const body = (await this.getJson('/federation/capacity')) as FederationCapacity;
+    if (!body || typeof body !== 'object' || typeof body.cpu_count !== 'number') {
+      throw new FederationPeerError(
+        'bad_response',
+        'Peer capacity response is malformed (is the peer running a federation-capable build?)'
+      );
+    }
+    return body;
+  }
+
+  /** One MCP tools/call. Tool-level errors (`isError`) become `remote_error`. */
+  async callTool<T = Record<string, unknown>>(
+    name: string,
+    args: Record<string, unknown>,
+    timeoutMs = this.timeoutMs
+  ): Promise<T> {
+    this.rpcId += 1;
+    const response = await this.request(
+      '/mcp',
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json, text/event-stream',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: this.rpcId,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      },
+      timeoutMs
+    );
+    const text = await response.text();
+    if (!response.ok && !text) {
+      throw new FederationPeerError('bad_response', `Peer MCP returned HTTP ${response.status}`);
+    }
+    const envelope = parseJsonRpcBody(response.headers.get('content-type'), text) as {
+      error?: { message?: string };
+      result?: { isError?: boolean; content?: Array<{ type?: string; text?: string }> };
+    };
+    if (envelope.error) {
+      throw new FederationPeerError(
+        'remote_error',
+        `${name}: ${sanitizeRemoteDetail(envelope.error.message ?? 'MCP error')}`
+      );
+    }
+    const textContent = envelope.result?.content?.find((item) => item.type === 'text')?.text;
+    if (envelope.result?.isError) {
+      throw new FederationPeerError(
+        'remote_error',
+        `${name}: ${sanitizeRemoteDetail(textContent ?? 'tool failed')}`
+      );
+    }
+    if (textContent === undefined) {
+      throw new FederationPeerError('bad_response', `${name}: empty tool result`);
+    }
+    try {
+      return JSON.parse(textContent) as T;
+    } catch {
+      throw new FederationPeerError('bad_response', `${name}: tool result is not JSON`);
+    }
+  }
+
+  /** Pages the peer's repos (bounded) for one whose remote URL matches. */
+  async findRepoByRemoteUrl(remoteUrl: string): Promise<RemoteRepoMatch | null> {
+    const wanted = canonicalRepoIdentity(remoteUrl);
+    if (!wanted) return null;
+    let offset = 0;
+    for (let page = 0; page < 20; page++) {
+      const result = await this.callTool<{
+        data?: RemoteRepoMatch[];
+        hasMore?: boolean;
+        nextOffset?: number;
+      }>('agor_repos_list', { limit: 50, offset });
+      const match = (result.data ?? []).find(
+        (repo) => canonicalRepoIdentity(repo.remote_url) === wanted
+      );
+      if (match) return match;
+      if (!result.hasMore || typeof result.nextOffset !== 'number') return null;
+      offset = result.nextOffset;
+    }
+    return null;
+  }
+
+  async resolveBoardId(preferred: string | null | undefined): Promise<string> {
+    if (preferred) return preferred;
+    const result = await this.callTool<{ data?: Array<{ board_id?: string }> }>(
+      'agor_boards_list',
+      { limit: 1 }
+    );
+    const boardId = result.data?.[0]?.board_id;
+    if (!boardId) {
+      throw new FederationPeerError(
+        'board_not_found',
+        'Peer has no board to place the branch on; set a target board on the peer'
+      );
+    }
+    return boardId;
+  }
+
+  async createBranch(input: {
+    repoId: string;
+    boardId: string;
+    branchName: string;
+    sourceBranch?: string;
+  }): Promise<{ branch_id: string }> {
+    const result = await this.callTool<{
+      branch_id?: string;
+      _readiness?: { outcome?: string; error?: string; message?: string };
+    }>(
+      'agor_branches_create',
+      {
+        repoId: input.repoId,
+        boardId: input.boardId,
+        branchName: input.branchName,
+        ...(input.sourceBranch ? { sourceBranch: input.sourceBranch } : {}),
+        waitForReady: true,
+      },
+      this.branchTimeoutMs
+    ).catch((error: unknown) => {
+      if (error instanceof FederationPeerError && error.code === 'remote_error') {
+        throw new FederationPeerError('branch_failed', error.message);
+      }
+      throw error;
+    });
+    if (!result.branch_id) {
+      throw new FederationPeerError('bad_response', 'Peer branch create returned no branch_id');
+    }
+    const outcome = result._readiness?.outcome;
+    if (outcome && outcome !== 'ready') {
+      throw new FederationPeerError(
+        'branch_failed',
+        `Peer branch ${result.branch_id} is not ready (${sanitizeRemoteDetail(outcome)})`
+      );
+    }
+    return { branch_id: result.branch_id };
+  }
+
+  async createSession(input: {
+    branchId: string;
+    prompt: string;
+    title?: string;
+    agenticTool?: string;
+  }): Promise<{ session_id: string; task_id: string | null }> {
+    const result = await this.callTool<{
+      session?: { session_id?: string };
+      taskId?: string;
+    }>('agor_sessions_create', {
+      branchId: input.branchId,
+      initialPrompt: input.prompt,
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.agenticTool ? { agenticTool: input.agenticTool } : {}),
+    }).catch((error: unknown) => {
+      if (error instanceof FederationPeerError && error.code === 'remote_error') {
+        throw new FederationPeerError('session_failed', error.message);
+      }
+      throw error;
+    });
+    const sessionId = result.session?.session_id;
+    if (!sessionId) {
+      throw new FederationPeerError('bad_response', 'Peer session create returned no session_id');
+    }
+    return { session_id: sessionId, task_id: result.taskId ?? null };
+  }
+
+  async getTaskStatus(taskId: string): Promise<FederationLinkStatus> {
+    const task = await this.callTool<{ status?: unknown }>('agor_tasks_get', { taskId });
+    return toLinkStatus(task.status);
+  }
+}

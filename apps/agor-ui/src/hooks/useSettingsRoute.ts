@@ -20,6 +20,7 @@ export const SETTINGS_SECTIONS = [
   'users',
   'about',
   'power',
+  'federation',
 ] as const;
 
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];

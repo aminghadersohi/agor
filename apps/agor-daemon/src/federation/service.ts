@@ -1,0 +1,378 @@
+import { cpus, freemem, hostname, loadavg, platform, totalmem } from 'node:os';
+import {
+  countActiveTasks,
+  FederationPeerRepository,
+  FederationSessionLinkRepository,
+  type TenantScopeAwareDatabase,
+} from '@agor/core/db';
+import { BadRequest, Forbidden, NotFound } from '@agor/core/feathers';
+import type {
+  AuthenticatedParams,
+  Branch,
+  FederationCapacity,
+  FederationDispatchRequest,
+  FederationPeer,
+  FederationPeerCreate,
+  FederationPeerPatch,
+  FederationPeerStatus,
+  FederationSessionLink,
+  PowerAdmissionStatus,
+  Repo,
+  SessionID,
+  UserID,
+} from '@agor/core/types';
+import { getSessionUrl } from '@agor/core/utils/url';
+import {
+  createTenantBoundDataAccess,
+  type TenantBoundDataAccess,
+} from '../utils/tenant-bound-data-access.js';
+import {
+  FederationPeerClient,
+  type FederationPeerClientOptions,
+  FederationPeerError,
+  normalizePeerBaseUrl,
+  sanitizeRemoteDetail,
+} from './peer-client.js';
+
+export type FederationClientFactory = (
+  options: FederationPeerClientOptions
+) => FederationPeerClient;
+
+/** The slice of the Feathers app dispatch reads the local branch and repo through (caller RBAC). */
+export interface FederationLocalReader {
+  getBranch(branchId: string, params: AuthenticatedParams): Promise<Branch>;
+  getRepo(repoId: string, params: AuthenticatedParams): Promise<Repo>;
+}
+
+export interface FederationServiceOptions {
+  db: TenantScopeAwareDatabase;
+  local: FederationLocalReader;
+  powerAdmission: () => PowerAdmissionStatus;
+  clientFactory?: FederationClientFactory;
+  now?: () => Date;
+}
+
+const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
+const MAX_PROMPT_BYTES = 64 * 1024;
+const PEER_FIELDS = new Set([
+  'name',
+  'base_url',
+  'api_key',
+  'ui_url',
+  'remote_board_id',
+  'enabled',
+]);
+
+function requireObject(data: unknown): Record<string, unknown> {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new BadRequest('Expected an object body');
+  }
+  const unknown = Object.keys(data).filter((key) => !PEER_FIELDS.has(key));
+  if (unknown.length > 0) throw new BadRequest(`Unknown peer fields: ${unknown.join(', ')}`);
+  return data as Record<string, unknown>;
+}
+
+function optionalUrl(value: unknown, field: string): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  if (typeof value !== 'string') throw new BadRequest(`${field} must be a string`);
+  try {
+    return normalizePeerBaseUrl(value);
+  } catch (error) {
+    throw new BadRequest(`${field}: ${(error as Error).message}`);
+  }
+}
+
+/** Validates create (all required) or patch (all optional) peer input. */
+export function parsePeerInput(data: unknown, mode: 'create'): FederationPeerCreate;
+export function parsePeerInput(data: unknown, mode: 'patch'): FederationPeerPatch;
+export function parsePeerInput(
+  data: unknown,
+  mode: 'create' | 'patch'
+): FederationPeerCreate | FederationPeerPatch {
+  const body = requireObject(data);
+  const out: FederationPeerPatch = {};
+  if (body.name !== undefined || mode === 'create') {
+    if (typeof body.name !== 'string' || !NAME_PATTERN.test(body.name.trim())) {
+      throw new BadRequest(
+        'name must be 1-64 letters, digits, spaces, dots, dashes or underscores'
+      );
+    }
+    out.name = body.name.trim();
+  }
+  if (body.base_url !== undefined || mode === 'create') {
+    const baseUrl = optionalUrl(body.base_url, 'base_url');
+    if (!baseUrl) throw new BadRequest('base_url is required');
+    out.base_url = baseUrl;
+  }
+  if (body.api_key !== undefined || mode === 'create') {
+    if (typeof body.api_key !== 'string' || !/^agor_sk_[A-Za-z0-9_-]{8,}$/.test(body.api_key)) {
+      throw new BadRequest('api_key must be an agor_sk_ personal API key from the peer');
+    }
+    out.api_key = body.api_key;
+  }
+  const uiUrl = optionalUrl(body.ui_url, 'ui_url');
+  if (uiUrl !== undefined) out.ui_url = uiUrl;
+  if (body.remote_board_id !== undefined) {
+    if (body.remote_board_id !== null && typeof body.remote_board_id !== 'string') {
+      throw new BadRequest('remote_board_id must be a string or null');
+    }
+    out.remote_board_id = (body.remote_board_id as string | null)?.trim() || null;
+  }
+  if (body.enabled !== undefined) {
+    if (typeof body.enabled !== 'boolean') throw new BadRequest('enabled must be a boolean');
+    out.enabled = body.enabled;
+  }
+  return out;
+}
+
+function errorStatus(error: unknown, now: Date): FederationPeerStatus {
+  if (error instanceof FederationPeerError) {
+    return {
+      ok: false,
+      checked_at: now.toISOString(),
+      error_code: error.code,
+      error: error.message,
+    };
+  }
+  return {
+    ok: false,
+    checked_at: now.toISOString(),
+    error_code: 'remote_error',
+    error: sanitizeRemoteDetail(error instanceof Error ? error.message : String(error)),
+  };
+}
+
+/** Converts a typed peer failure into a client-facing 400 with a stable code. */
+function toBadRequest(error: unknown): never {
+  if (error instanceof FederationPeerError) {
+    throw new BadRequest(error.message, { code: error.code });
+  }
+  throw error;
+}
+
+/** Remote Session URL in the peer's UI, built from trusted peer config only. */
+export function remoteSessionUrl(
+  peer: Pick<FederationPeer, 'base_url' | 'ui_url'>,
+  sessionId: string
+): string {
+  return getSessionUrl(sessionId as SessionID, peer.ui_url ?? peer.base_url);
+}
+
+export class FederationService {
+  private readonly data: TenantBoundDataAccess;
+  private readonly clientFactory: FederationClientFactory;
+  private readonly now: () => Date;
+
+  constructor(private readonly options: FederationServiceOptions) {
+    this.data = createTenantBoundDataAccess(options.db);
+    this.clientFactory = options.clientFactory ?? ((opts) => new FederationPeerClient(opts));
+    this.now = options.now ?? (() => new Date());
+  }
+
+  listPeers(): Promise<FederationPeer[]> {
+    return this.data.read((db) => new FederationPeerRepository(db).findAll());
+  }
+
+  async getPeer(peerId: string): Promise<FederationPeer> {
+    const peer = await this.data.read((db) => new FederationPeerRepository(db).findById(peerId));
+    if (!peer) throw new NotFound('Federation peer not found');
+    return peer;
+  }
+
+  async createPeer(data: unknown, params: AuthenticatedParams): Promise<FederationPeer> {
+    const input = parsePeerInput(data, 'create');
+    const userId = params.user?.user_id as UserID | undefined;
+    if (!userId) throw new Forbidden('Authentication required');
+    return this.data.write(async (db) => {
+      const repo = new FederationPeerRepository(db);
+      if (await repo.findByName(input.name)) {
+        throw new BadRequest(`A peer named "${input.name}" already exists`);
+      }
+      return repo.create({ ...input, created_by: userId });
+    });
+  }
+
+  async patchPeer(peerId: string, data: unknown): Promise<FederationPeer> {
+    const input = parsePeerInput(data, 'patch');
+    const updated = await this.data.write(async (db) => {
+      const repo = new FederationPeerRepository(db);
+      if (input.name) {
+        const clash = await repo.findByName(input.name);
+        if (clash && clash.peer_id !== peerId) {
+          throw new BadRequest(`A peer named "${input.name}" already exists`);
+        }
+      }
+      return repo.update(peerId, input);
+    });
+    if (!updated) throw new NotFound('Federation peer not found');
+    return updated;
+  }
+
+  async removePeer(peerId: string): Promise<FederationPeer> {
+    const peer = await this.getPeer(peerId);
+    await this.data.write((db) => new FederationPeerRepository(db).remove(peerId));
+    return peer;
+  }
+
+  /** Builds a client for an enabled peer. The decrypted key stays inside the client. */
+  async clientFor(peerId: string): Promise<{ peer: FederationPeer; client: FederationPeerClient }> {
+    const peer = await this.getPeer(peerId);
+    if (!peer.enabled) throw new BadRequest(`Peer "${peer.name}" is disabled`);
+    const apiKey = await this.data.read((db) => new FederationPeerRepository(db).getApiKey(peerId));
+    if (!apiKey) throw new NotFound('Federation peer not found');
+    return { peer, client: this.clientFactory({ baseUrl: peer.base_url, apiKey }) };
+  }
+
+  /** Probes peer health and capacity, records the outcome, and returns it. Never throws on peer failure. */
+  async testPeer(peerId: string): Promise<FederationPeerStatus> {
+    const { client } = await this.clientFor(peerId);
+    let status: FederationPeerStatus;
+    try {
+      await client.health();
+      const capacity = await client.capacity();
+      status = { ok: true, checked_at: this.now().toISOString(), capacity };
+    } catch (error) {
+      status = errorStatus(error, this.now());
+    }
+    await this.data.write((db) => new FederationPeerRepository(db).recordStatus(peerId, status));
+    return status;
+  }
+
+  /** This host's load. Running-task count is the caller tenant's view. */
+  async localCapacity(): Promise<FederationCapacity> {
+    const runningTasks = await this.data.read((db) => countActiveTasks(db));
+    const [one, five, fifteen] = loadavg();
+    const cpuCount = Math.max(1, cpus().length);
+    const admission = this.options.powerAdmission();
+    return {
+      hostname: hostname(),
+      platform: platform(),
+      cpu_count: cpuCount,
+      loadavg: [one, five, fifteen],
+      load_per_cpu: Math.round((one / cpuCount) * 100) / 100,
+      total_mem_bytes: totalmem(),
+      free_mem_bytes: freemem(),
+      running_tasks: runningTasks,
+      power: { held: admission.held, state: admission.state, reason: admission.reason },
+      observed_at: this.now().toISOString(),
+    };
+  }
+
+  /**
+   * Hands one prompt to a peer: match the repo by remote URL, create a branch
+   * from the same ref on the peer's target board, start a Session, and record
+   * a local link for the status poller. No repo is cloned on the peer.
+   */
+  async dispatch(data: unknown, params: AuthenticatedParams): Promise<FederationSessionLink> {
+    const request = parseDispatchRequest(data);
+    const userId = params.user?.user_id as UserID | undefined;
+    if (!userId) throw new Forbidden('Authentication required');
+    // Caller-scoped reads: dispatch never reveals a branch the caller cannot see.
+    const branch = await this.options.local.getBranch(request.branch_id, params);
+    const repo = await this.options.local.getRepo(branch.repo_id, params);
+    if (!repo.remote_url) {
+      throw new BadRequest('The local repository has no remote URL to match on the peer');
+    }
+    const { peer, client } = await this.clientFor(request.peer_id);
+    try {
+      const remoteRepo = await client.findRepoByRemoteUrl(repo.remote_url);
+      if (!remoteRepo) {
+        throw new FederationPeerError(
+          'repo_not_found',
+          `Peer "${peer.name}" has no repository for ${sanitizeRemoteDetail(repo.remote_url)}; add it on the peer first`
+        );
+      }
+      const boardId = await client.resolveBoardId(peer.remote_board_id);
+      const remoteBranch = await client.createBranch({
+        repoId: remoteRepo.repo_id,
+        boardId,
+        branchName: request.remote_branch_name ?? branch.name,
+        sourceBranch: request.source_branch ?? branch.ref,
+      });
+      const remoteSession = await client.createSession({
+        branchId: remoteBranch.branch_id,
+        prompt: request.prompt,
+        title: request.title,
+        agenticTool: request.agentic_tool,
+      });
+      return await this.data.write((db) =>
+        new FederationSessionLinkRepository(db).create(
+          {
+            peer_id: peer.peer_id,
+            local_branch_id: branch.branch_id,
+            local_board_id: branch.board_id ?? null,
+            remote_repo_id: remoteRepo.repo_id,
+            remote_branch_id: remoteBranch.branch_id,
+            remote_session_id: remoteSession.session_id,
+            remote_task_id: remoteSession.task_id,
+            remote_url: remoteSessionUrl(peer, remoteSession.session_id),
+            title: request.title ?? null,
+            created_by: userId,
+          },
+          this.now()
+        )
+      );
+    } catch (error) {
+      toBadRequest(error);
+    }
+  }
+
+  listLinks(query: Record<string, unknown> = {}): Promise<FederationSessionLink[]> {
+    const pick = (key: string) =>
+      typeof query[key] === 'string' ? (query[key] as string) : undefined;
+    const limit = typeof query.$limit === 'number' ? query.$limit : Number(query.$limit ?? 100);
+    return this.data.read((db) =>
+      new FederationSessionLinkRepository(db).find({
+        peerId: pick('peer_id'),
+        boardId: pick('local_board_id'),
+        branchId: pick('local_branch_id'),
+        limit: Number.isFinite(limit) ? limit : 100,
+      })
+    );
+  }
+}
+
+const DISPATCH_FIELDS = new Set([
+  'peer_id',
+  'branch_id',
+  'prompt',
+  'remote_branch_name',
+  'source_branch',
+  'title',
+  'agentic_tool',
+]);
+
+export function parseDispatchRequest(data: unknown): FederationDispatchRequest {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new BadRequest('Expected an object body');
+  }
+  const body = data as Record<string, unknown>;
+  const unknown = Object.keys(body).filter((key) => !DISPATCH_FIELDS.has(key));
+  if (unknown.length > 0) throw new BadRequest(`Unknown dispatch fields: ${unknown.join(', ')}`);
+  const str = (key: string, required: boolean, max = 200): string | undefined => {
+    const value = body[key];
+    if (value === undefined || value === null || value === '') {
+      if (required) throw new BadRequest(`${key} is required`);
+      return undefined;
+    }
+    if (typeof value !== 'string' || value.length > max) {
+      throw new BadRequest(`${key} must be a string of at most ${max} characters`);
+    }
+    return value.trim();
+  };
+  const prompt = body.prompt;
+  if (typeof prompt !== 'string' || !prompt.trim()) throw new BadRequest('prompt is required');
+  if (Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES) {
+    throw new BadRequest('prompt is too large (64 KiB max)');
+  }
+  return {
+    peer_id: str('peer_id', true) as FederationDispatchRequest['peer_id'],
+    branch_id: str('branch_id', true) as FederationDispatchRequest['branch_id'],
+    prompt,
+    remote_branch_name: str('remote_branch_name', false, 100),
+    source_branch: str('source_branch', false),
+    title: str('title', false),
+    agentic_tool: str('agentic_tool', false, 40),
+  };
+}

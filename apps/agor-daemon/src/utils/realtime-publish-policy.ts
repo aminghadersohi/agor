@@ -159,6 +159,26 @@ export const REALTIME_PUBLISH_POLICY = {
     audience: 'none',
     why: 'The dedicated mutation returns its projection; the canonical sessions.patched event refreshes viewers.',
   },
+  'federation-peers': {
+    audience: 'none',
+    why: 'Admin federation peer registry; the Settings pane refetches after its own mutations.',
+  },
+  'federation-peers/:id/test': {
+    audience: 'none',
+    why: 'RPC-shaped admin probe; the result is returned to the caller only.',
+  },
+  'federation/capacity': {
+    audience: 'none',
+    why: 'Read-only host load query for peers and admins; no subscriber.',
+  },
+  'federation/dispatch': {
+    audience: 'none',
+    why: 'RPC-shaped admin dispatch; the link is returned to the caller and boards poll links.',
+  },
+  'federation-session-links': {
+    audience: 'none',
+    why: 'Admin-only remote link projection; board badges refetch on an interval.',
+  },
   'power-management': {
     audience: 'tenant',
     minimumRole: 'admin',

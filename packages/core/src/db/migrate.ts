@@ -136,6 +136,19 @@ export function createMigrationImpactRegistry(
 
 const MIGRATION_IMPACT_REGISTRY = createMigrationImpactRegistry([
   [
+    '9037_federation',
+    {
+      requiresOfflineCutover: false,
+      impact: defineMigrationImpact({
+        classification: 'schema',
+        userAction: 'none',
+        rollbackCompatibility: 'compatible',
+        summary:
+          'Adds LAN federation peers and remote Session links. Nothing changes until an administrator adds a peer; older binaries ignore both tables.',
+      }),
+    },
+  ],
+  [
     '9036_session_reminder_wake_conditions',
     {
       requiresOfflineCutover: false,

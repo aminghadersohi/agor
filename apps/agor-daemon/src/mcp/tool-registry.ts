@@ -57,6 +57,8 @@ export const DOMAIN_DESCRIPTIONS: Record<string, string> = {
     'Photo galleries for users, teammates, and boards: list, view, upload, reorder, and delete',
   analytics: 'Usage and cost tracking leaderboard',
   power: 'Read-only host power policy status: whether new work is held and why',
+  federation:
+    'LAN federation: list peer Agor daemons, compare host capacity, and dispatch Sessions to a peer (admin only)',
   'mcp-servers': 'External MCP server configuration and OAuth management',
   gateway: 'Gateway channels for Slack, GitHub, Teams, and other message integrations',
   widgets:

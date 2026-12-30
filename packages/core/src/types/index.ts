@@ -17,6 +17,7 @@ export * from './entity-color';
 export * from './environment-command';
 export * from './executor-admission';
 export * from './feathers';
+export * from './federation';
 export * from './file';
 export * from './front-desk';
 export * from './gateway';

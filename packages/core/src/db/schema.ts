@@ -91,3 +91,6 @@ export const branchFrontDeskSessions = schema.branchFrontDeskSessions;
 export const opencodeCheckpointAttempts = schema.opencodeCheckpointAttempts;
 
 export const scheduleFailureNotifications = schema.scheduleFailureNotifications;
+
+export const federationPeers = schema.federationPeers;
+export const federationSessionLinks = schema.federationSessionLinks;

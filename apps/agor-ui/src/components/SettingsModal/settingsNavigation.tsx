@@ -1,6 +1,7 @@
 import {
   AppstoreOutlined,
   BranchesOutlined,
+  CloudServerOutlined,
   ClusterOutlined,
   ControlOutlined,
   CreditCardOutlined,
@@ -114,7 +115,7 @@ export function buildSettingsNav({
       title: 'System',
       mobileTitle: 'About',
       rows: [
-        // Fork-only: UPS power policy is an administrator-only pane.
+        // Fork-only: UPS power policy and LAN federation are administrator-only panes.
         ...(isAdmin
           ? [
               {
@@ -122,6 +123,11 @@ export function buildSettingsNav({
                 label: 'UPS Power',
                 mobileLabel: 'UPS power',
                 icon: <ThunderboltOutlined />,
+              },
+              {
+                section: 'federation' as const,
+                label: 'Federation',
+                icon: <CloudServerOutlined />,
               },
             ]
           : []),
