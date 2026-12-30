@@ -6,6 +6,7 @@ import {
   jitterDelay,
 } from '@agor/core/coordination';
 import {
+  isTransientDbConnectionError,
   runWithSystemDatabaseScope,
   runWithTenantContext,
   runWithTenantDatabaseScope,
@@ -180,10 +181,22 @@ export class TaskRuntimeReconciler {
     return this.databaseOutageObserved || this.nowMs() < this.heartbeatGraceUntilMs;
   }
 
+  /**
+   * External evidence that the database connection dropped (the owned standalone
+   * topology's authority connection). Covers outages that fit between two idle
+   * discovery scans.
+   */
+  noteDatabaseOutage(): void {
+    this.databaseOutageObserved = true;
+  }
+
   private noteDiscoverySucceeded(): void {
     if (!this.databaseOutageObserved) return;
     this.databaseOutageObserved = false;
     if (!this.options.config.enabled) return;
+    // Never extend an active grace: flapping connectivity cannot postpone
+    // reaping indefinitely; each window is granted from its first recovery.
+    if (this.nowMs() < this.heartbeatGraceUntilMs) return;
     this.heartbeatGraceUntilMs = this.nowMs() + this.options.config.stale_after_ms;
     console.info(
       `[distributed-work.task-runtime] event=database_recovered` +
@@ -491,7 +504,9 @@ export class TaskRuntimeReconciler {
       }
       return stats;
     } catch (error) {
-      this.databaseOutageObserved = true;
+      // Only a dropped/refused connection is an outage; statement timeouts and
+      // query bugs must never suppress heartbeat reaping.
+      if (isTransientDbConnectionError(error)) this.databaseOutageObserved = true;
       console.warn(
         `[distributed-work.task-runtime] event=scan_failed instance_id=${JSON.stringify(this.options.workIdentity.instanceId)} boot_id=${JSON.stringify(this.options.workIdentity.bootId)} error=${JSON.stringify(error instanceof Error ? error.name : 'unknown')}`
       );

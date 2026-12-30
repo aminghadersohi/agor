@@ -139,6 +139,7 @@ function makeStartupContextWithGuardedDb(fixtures: StartupFixtures = {}) {
       stop: vi.fn(),
       status: () => ({ ownership: 'owned', held: false }),
       subscribe: vi.fn(() => vi.fn()),
+      onOwnershipLost: vi.fn(() => vi.fn()),
       markRecoveryQueueDrained: vi.fn(),
       assertOwnershipInTransaction: vi.fn(async () => {}),
       closeOwnership: vi.fn(async () => {}),

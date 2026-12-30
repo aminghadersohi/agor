@@ -445,6 +445,69 @@ describe('standalone ownership supervision', () => {
     expect(controller.status().ownership).toBe('lost');
   });
 
+  it('never adopts a replacement when shutdown begins while the swap waits on the admission mutex', async () => {
+    const owner = new FakeOwner();
+    const replacement = new FakeOwner();
+    const reacquire = vi.fn(async () => asOwner(replacement));
+    const controller = supervised(owner, reacquire);
+    owner.lost = true;
+    // An admission holds the mutex across the reacquire, so the swap must queue.
+    const mutex = Reflect.get(controller, 'mutex') as { acquire(): Promise<() => void> };
+    const releaseMutex = await mutex.acquire();
+    const supervising = controller.superviseOwnershipOnce();
+    await vi.waitFor(() => expect(reacquire).toHaveBeenCalledOnce());
+    const stopping = controller.stop();
+    releaseMutex();
+    await expect(supervising).resolves.toBe('idle');
+    await stopping;
+    expect(replacement.close).toHaveBeenCalledOnce();
+    expect(controller.status().ownership).toBe('lost');
+  });
+
+  it('bounds a hung reacquire, keeps retrying, and closes the late result', async () => {
+    const owner = new FakeOwner();
+    const late = new FakeOwner();
+    let finish!: () => void;
+    const reacquire = vi.fn(
+      () =>
+        new Promise<StandalonePowerOwner>((resolve) => {
+          finish = () => resolve(asOwner(late));
+        })
+    );
+    const controller = new PowerPolicyController(off(), null, new FakeClock());
+    controller.setOwnership(asOwner(owner), {
+      reacquire,
+      checkIntervalMs: 3_600_000,
+      reacquireTimeoutMs: 20,
+    });
+    controller.start();
+    owner.lost = true;
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('retrying');
+    finish();
+    await vi.waitFor(() => expect(late.close).toHaveBeenCalledOnce());
+    expect(controller.status().ownership).toBe('lost');
+    await controller.stop();
+  });
+
+  it('notifies ownership-loss listeners once per lost connection', async () => {
+    const owner = new FakeOwner();
+    const replacement = new FakeOwner();
+    const reacquire = vi
+      .fn<() => Promise<StandalonePowerOwner>>()
+      .mockRejectedValueOnce(new StandalonePowerOwnershipError('unavailable'))
+      .mockResolvedValueOnce(asOwner(replacement));
+    const controller = supervised(owner, reacquire);
+    const lostSignal = vi.fn();
+    controller.onOwnershipLost(lostSignal);
+    await controller.superviseOwnershipOnce();
+    expect(lostSignal).not.toHaveBeenCalled();
+    owner.lost = true;
+    await controller.superviseOwnershipOnce();
+    await controller.superviseOwnershipOnce();
+    expect(lostSignal).toHaveBeenCalledOnce();
+    await controller.stop();
+  });
+
   it('never reacquires without a configured recovery path', async () => {
     const owner = new FakeOwner();
     const controller = new PowerPolicyController(off(), null, new FakeClock());

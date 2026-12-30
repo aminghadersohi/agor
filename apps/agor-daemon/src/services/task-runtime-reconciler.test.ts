@@ -65,6 +65,9 @@ describe('remote pre-connect startup policy', () => {
 });
 
 describe('database outage heartbeat grace', () => {
+  // postgres.js PostgresError shape for 57P03 cannot_connect_now (crash recovery).
+  const recoveryModeError = () =>
+    Object.assign(new Error('the database system is in recovery mode'), { code: '57P03' });
   function reconcilerWithClock(staleAfterMs = 30_000) {
     let nowMs = Date.UTC(2026, 11, 30, 17, 28);
     const reconciler = new TaskRuntimeReconciler({
@@ -75,9 +78,9 @@ describe('database outage heartbeat grace', () => {
       now: () => new Date(nowMs),
     });
     const suspended: boolean[] = [];
-    let failing = false;
+    let failing: Error | false = false;
     Reflect.set(reconciler, 'discoverCandidates', async (suspendHeartbeat: boolean) => {
-      if (failing) throw new Error('the database system is in recovery mode');
+      if (failing) throw failing;
       suspended.push(suspendHeartbeat);
       return [];
     });
@@ -87,8 +90,8 @@ describe('database outage heartbeat grace', () => {
       advance: (ms: number) => {
         nowMs += ms;
       },
-      setFailing: (value: boolean) => {
-        failing = value;
+      setFailing: (value: boolean | Error) => {
+        failing = value === true ? recoveryModeError() : value;
       },
     };
   }
@@ -117,5 +120,50 @@ describe('database outage heartbeat grace', () => {
     advance(1);
     await reconciler.checkOnce(); // Dead executors are still reaped one window later.
     expect(suspended).toEqual([false, true, true, false]);
+  });
+
+  it('never treats a non-connection failure as an outage', async () => {
+    const { reconciler, suspended, advance, setFailing } = reconcilerWithClock(30_000);
+    setFailing(
+      Object.assign(new Error('canceling statement due to statement timeout'), {
+        code: '57014',
+      })
+    );
+    await reconciler.checkOnce();
+    setFailing(false);
+    advance(10_000);
+    await reconciler.checkOnce();
+    expect(suspended).toEqual([false]);
+  });
+
+  it('never extends an active grace when connectivity flaps', async () => {
+    const { reconciler, suspended, advance, setFailing } = reconcilerWithClock(30_000);
+    setFailing(true);
+    await reconciler.checkOnce();
+    setFailing(false);
+    advance(1_000);
+    await reconciler.checkOnce(); // grace until +30s from here
+    for (let i = 0; i < 2; i += 1) {
+      setFailing(true);
+      advance(10_000);
+      await reconciler.checkOnce();
+      setFailing(false);
+      advance(1_000);
+      await reconciler.checkOnce();
+    }
+    advance(8_000); // 30s after the first recovery
+    await reconciler.checkOnce();
+    expect(suspended.at(-1)).toBe(false);
+  });
+
+  it('accepts an external outage signal that no scan observed', async () => {
+    const { reconciler, suspended, advance } = reconcilerWithClock(30_000);
+    await reconciler.checkOnce();
+    reconciler.noteDatabaseOutage();
+    advance(60_000);
+    await reconciler.checkOnce();
+    advance(30_000);
+    await reconciler.checkOnce();
+    expect(suspended).toEqual([false, true, false]);
   });
 });

@@ -296,6 +296,10 @@ describe.skipIf(!url || process.env.AGOR_DB_DIALECT !== 'postgresql')(
         // The NOSUPERUSER role may terminate its own disposable backend only.
         await tx.execute(sql`SELECT pg_terminate_backend(${binding.pid})`);
       });
+      // Termination is asynchronous: wait until the server released the owner's lock.
+      await inTenant(s.tenant, (tx) =>
+        tx.execute(sql`SELECT pg_advisory_xact_lock(${OWNER_LOCK_FAMILY}, hashtext(${s.tenant}))`)
+      );
       await expect(claim(s, c)).rejects.toThrow(/ownership unavailable/);
       expect(c.status()).toMatchObject({ mode: 'off', ownership: 'lost', held: false });
       expect(

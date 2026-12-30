@@ -47,6 +47,8 @@ export interface StandalonePowerOwnershipRecovery {
   /** Reacquisition backoff while the server is recovering. */
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
+  /** Bound on one reacquisition attempt; a late result is closed, never adopted. */
+  reacquireTimeoutMs?: number;
   random?: () => number;
 }
 
@@ -55,6 +57,24 @@ export type OwnershipSupervisionOutcome = 'owned' | 'reacquired' | 'retrying' | 
 const DEFAULT_OWNERSHIP_CHECK_INTERVAL_MS = 5_000;
 const DEFAULT_OWNERSHIP_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_OWNERSHIP_RETRY_MAX_DELAY_MS = 30_000;
+const DEFAULT_OWNERSHIP_REACQUIRE_TIMEOUT_MS = 20_000;
+/** Shutdown never waits longer than this for a supervision step; late owners close themselves. */
+const OWNERSHIP_SHUTDOWN_WAIT_MS = 2_000;
+
+class OwnershipReacquireTimeout extends Error {}
+
+async function settleWithin(promise: Promise<unknown> | undefined, ms: number): Promise<void> {
+  if (!promise) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    promise.catch(() => undefined),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+}
 
 export type PowerDispatchDecision =
   | { outcome: 'allowed'; wouldHold: boolean }
@@ -68,6 +88,8 @@ export class PowerPolicyController {
   private ownershipClosed = false;
   private ownershipBlocked = false;
   private ownershipRetryAttempts = 0;
+  private notifiedLostOwner?: StandalonePowerOwner;
+  private readonly ownershipLossListeners = new Set<() => void>();
   private stateMachine: PowerPolicyStateMachine;
   private readonly mutex = new AsyncMutex();
   private readonly listeners = new Set<(transition: PowerPolicyTransition) => void>();
@@ -107,6 +129,16 @@ export class PowerPolicyController {
   }
 
   /**
+   * Notified once per lost authority connection. The owned standalone topology
+   * loses it exactly when PostgreSQL restarts or recovers, so the Task runtime
+   * reconciler uses this as a database-outage signal for heartbeat grace.
+   */
+  onOwnershipLost(listener: () => void): () => void {
+    this.ownershipLossListeners.add(listener);
+    return () => this.ownershipLossListeners.delete(listener);
+  }
+
+  /**
    * One supervision step: probe the dedicated authority backend and, when this
    * process lost it (PostgreSQL restart/crash recovery, killed backend), try to
    * reacquire. While lost, admissions keep failing closed exactly as before;
@@ -132,9 +164,19 @@ export class PowerPolicyController {
       this.ownershipRetryAttempts = 0;
       return 'owned';
     }
+    if (this.notifiedLostOwner !== lost) {
+      this.notifiedLostOwner = lost;
+      for (const listener of this.ownershipLossListeners) {
+        try {
+          listener();
+        } catch {
+          // A listener never decides ownership.
+        }
+      }
+    }
     let next: StandalonePowerOwner;
     try {
-      next = await recovery.reacquire(lost);
+      next = await this.reacquireWithin(recovery, lost);
     } catch (error) {
       const failure =
         error instanceof StandalonePowerOwnershipError
@@ -160,17 +202,22 @@ export class PowerPolicyController {
       );
       return 'retrying';
     }
-    if (this.ownershipClosed || this.stopped || this.owner !== lost) {
+    // Swap under the admission fence so no claim interleaves with the replacement.
+    // Shutdown may begin while this waits on the mutex, so decide only once held.
+    const release = await this.mutex.acquire();
+    let adopted = false;
+    try {
+      if (!this.ownershipClosed && !this.stopped && this.owner === lost) {
+        this.owner = next;
+        adopted = true;
+      }
+    } finally {
+      release();
+    }
+    if (!adopted) {
       // Shutdown (or another replacement) won the race; never keep a stray owner.
       await next.close();
       return 'idle';
-    }
-    // Swap under the admission fence so no claim interleaves with the replacement.
-    const release = await this.mutex.acquire();
-    try {
-      this.owner = next;
-    } finally {
-      release();
     }
     const attempts = this.ownershipRetryAttempts;
     this.ownershipRetryAttempts = 0;
@@ -178,6 +225,38 @@ export class PowerPolicyController {
       formatStructuredLog('[power-policy]', { event: 'ownership_reacquired', attempts })
     );
     return 'reacquired';
+  }
+
+  private async reacquireWithin(
+    recovery: StandalonePowerOwnershipRecovery,
+    lost: StandalonePowerOwner
+  ): Promise<StandalonePowerOwner> {
+    const pending = recovery.reacquire(lost);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new OwnershipReacquireTimeout()),
+            recovery.reacquireTimeoutMs ?? DEFAULT_OWNERSHIP_REACQUIRE_TIMEOUT_MS
+          );
+          timer.unref?.();
+        }),
+      ]);
+    } catch (error) {
+      if (error instanceof OwnershipReacquireTimeout) {
+        // A hung server (half-open socket during recovery) must not stall
+        // supervision or shutdown. Whatever it eventually builds is closed.
+        void pending.then(
+          (late) => late.close(),
+          () => undefined
+        );
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private scheduleOwnershipCheck(delayMs: number): void {
@@ -227,7 +306,7 @@ export class PowerPolicyController {
     this.ownershipClosed = true;
     if (this.ownershipTimer) clearTimeout(this.ownershipTimer);
     this.ownershipTimer = undefined;
-    await this.activeOwnershipCheck?.catch(() => undefined);
+    await settleWithin(this.activeOwnershipCheck, OWNERSHIP_SHUTDOWN_WAIT_MS);
     await this.owner?.close();
   }
 
@@ -291,8 +370,9 @@ export class PowerPolicyController {
     this.owner?.stopAdmissions();
     if (this.ownershipTimer) clearTimeout(this.ownershipTimer);
     this.ownershipTimer = undefined;
-    // An in-flight reacquisition observes `stopped` and closes what it built.
-    await this.activeOwnershipCheck?.catch(() => undefined);
+    // An in-flight reacquisition observes `stopped` under the mutex and closes
+    // what it built; shutdown waits only briefly for it.
+    await settleWithin(this.activeOwnershipCheck, OWNERSHIP_SHUTDOWN_WAIT_MS);
     if (this.config.mode !== 'off') this.draining = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;

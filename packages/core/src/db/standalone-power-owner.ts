@@ -98,8 +98,11 @@ function parseBinding(raw: string | null): Binding | null {
  * name the lost instance's boot, so a daemon that took ownership in between is
  * never displaced (`superseded`, permanent).
  */
+class OwnershipProbeTimeout extends Error {}
+
 export class StandalonePowerOwner {
   private lost = false;
+  private probeTimeouts = 0;
   private constructor(
     private readonly client: ReturnType<typeof postgres>,
     private readonly connection: Awaited<ReturnType<ReturnType<typeof postgres>['reserve']>>,
@@ -246,16 +249,16 @@ export class StandalonePowerOwner {
       // Bounded: an unresponsive authority backend is as unusable as a dead one.
       const probe = this.connection`SELECT pg_backend_pid() AS pid`;
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error('ownership probe timed out')),
-          REFRESH_TIMEOUT_MS
-        );
+        timer = setTimeout(() => reject(new OwnershipProbeTimeout()), REFRESH_TIMEOUT_MS);
         timer.unref?.();
       });
       const [row] = await Promise.race([probe, timeout]);
+      this.probeTimeouts = 0;
       if (Number(row.pid) !== this.binding.pid) this.lost = true;
-    } catch {
-      this.lost = true;
+    } catch (error) {
+      // A closed socket is reported by onclose; an error is loss. One slow probe
+      // (e.g. a checkpoint stall) is not: give up a healthy lock only on a repeat.
+      if (!(error instanceof OwnershipProbeTimeout) || ++this.probeTimeouts >= 2) this.lost = true;
     } finally {
       if (timer) clearTimeout(timer);
     }

@@ -962,6 +962,9 @@ export async function startup(ctx: StartupContext): Promise<void> {
     dispatchConnectTimeoutMs: resolveDispatchConnectTimeoutMs(config.execution),
   });
   taskRuntimeReconciler.start();
+  // Owned standalone PostgreSQL: losing the authority connection means the
+  // database restarted/recovered, so live executors' heartbeats aged too.
+  powerPolicyController.onOwnershipLost(() => taskRuntimeReconciler.noteDatabaseOutage());
   console.log(
     heartbeatConfig.enabled
       ? `💓 Task runtime reconciler started (interval: ${heartbeatConfig.interval_ms}ms, stale after: ${heartbeatConfig.stale_after_ms}ms, policy: ${ctx.taskRuntimePolicy})`
