@@ -9,7 +9,7 @@
  * loopback-HTTP exception on the engine made `deployment.mode: standalone` on
  * PostgreSQL reject, at `flow_create`, the very callback that
  * `resolveMcpOAuthCallbackOrigin` had already admitted. That is the shape of
- * Amin's box: standalone + PostgreSQL + `daemon.base_url: http://localhost:5173`.
+ * the reported setup: standalone + PostgreSQL + `daemon.base_url: http://localhost:5173`.
  *
  * These cases run offline on SQLite with `isPostgresDatabaseHandle` stubbed, so
  * the engine and the deployment mode can be varied independently without a
