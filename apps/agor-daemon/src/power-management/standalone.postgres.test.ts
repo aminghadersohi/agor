@@ -35,7 +35,7 @@ import {
   SessionStatus,
   TaskStatus,
 } from '@agor/core/types';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SchedulerService } from '../services/scheduler.js';
 import { prepareTaskRuntimeStartup, type StartupContext } from '../startup.js';
 import { PowerPolicyController } from './controller.js';
@@ -755,7 +755,11 @@ describe.skipIf(!url || process.env.AGOR_DB_DIALECT !== 'postgresql')(
       const c = await supervisedController(s.tenant, owner);
       try {
         const before = await binding(s.tenant);
+        const lostSignal = vi.fn();
+        c.onOwnershipLost(lostSignal);
         await dropAuthorityBackend(s.tenant);
+        // The closed socket itself signals loss (feeds heartbeat grace) before any probe.
+        await vi.waitFor(() => expect(lostSignal).toHaveBeenCalledOnce());
         // Fail closed while lost: no admission may cross a missing authority.
         await expect(claim(s, c)).rejects.toThrow(/ownership unavailable/);
         expect(c.status().ownership).toBe('lost');

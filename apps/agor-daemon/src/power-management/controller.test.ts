@@ -464,7 +464,7 @@ describe('standalone ownership supervision', () => {
     expect(controller.status().ownership).toBe('lost');
   });
 
-  it('bounds a hung reacquire, keeps retrying, and closes the late result', async () => {
+  function hungReacquire() {
     const owner = new FakeOwner();
     const late = new FakeOwner();
     let finish!: () => void;
@@ -482,11 +482,30 @@ describe('standalone ownership supervision', () => {
     });
     controller.start();
     owner.lost = true;
+    return { controller, late, reacquire, finish: () => finish() };
+  }
+
+  it('bounds a hung reacquire without overlapping attempts, then adopts its late success', async () => {
+    const { controller, late, reacquire, finish } = hungReacquire();
     await expect(controller.superviseOwnershipOnce()).resolves.toBe('retrying');
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('retrying');
+    // A second concurrent attempt would see the first one's fresh binding as superseded.
+    expect(reacquire).toHaveBeenCalledOnce();
     finish();
-    await vi.waitFor(() => expect(late.close).toHaveBeenCalledOnce());
-    expect(controller.status().ownership).toBe('lost');
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('reacquired');
+    expect(reacquire).toHaveBeenCalledOnce();
+    expect(late.close).not.toHaveBeenCalled();
+    expect(controller.status().ownership).toBe('owned');
     await controller.stop();
+  });
+
+  it('closes a timed-out attempt that completes after shutdown', async () => {
+    const { controller, late, finish } = hungReacquire();
+    await expect(controller.superviseOwnershipOnce()).resolves.toBe('retrying');
+    await controller.stop();
+    await controller.closeOwnership();
+    finish();
+    await vi.waitFor(() => expect(late.close).toHaveBeenCalled());
   });
 
   it('notifies ownership-loss listeners once per lost connection', async () => {

@@ -103,6 +103,7 @@ class OwnershipProbeTimeout extends Error {}
 export class StandalonePowerOwner {
   private lost = false;
   private probeTimeouts = 0;
+  private readonly lostListeners = new Set<() => void>();
   private constructor(
     private readonly client: ReturnType<typeof postgres>,
     private readonly connection: Awaited<ReturnType<ReturnType<typeof postgres>['reserve']>>,
@@ -156,7 +157,7 @@ export class StandalonePowerOwner {
       connection: { statement_timeout: 10000, idle_in_transaction_session_timeout: 15000 },
       onclose: () => {
         closed = true;
-        if (built) built.lost = true;
+        built?.markLost();
       },
     });
     try {
@@ -221,13 +222,34 @@ export class StandalonePowerOwner {
         return new StandalonePowerOwner(client, connection, tenantId, binding);
       });
       built = owner;
-      if (closed) owner.lost = true;
+      if (closed) owner.markLost();
       return owner;
     } catch (error) {
       await client.end({ timeout: 0 });
       throw error instanceof StandalonePowerOwnershipError
         ? error
         : new StandalonePowerOwnershipError('unavailable');
+    }
+  }
+
+  /**
+   * Notified once when the authority connection closes (server restart, crash
+   * recovery, terminated backend). Advisory only: admissions never trust it.
+   */
+  onLost(listener: () => void): () => void {
+    this.lostListeners.add(listener);
+    return () => this.lostListeners.delete(listener);
+  }
+
+  private markLost(): void {
+    if (this.lost) return;
+    this.lost = true;
+    for (const listener of this.lostListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener never decides ownership.
+      }
     }
   }
 

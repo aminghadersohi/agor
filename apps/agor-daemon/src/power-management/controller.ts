@@ -61,7 +61,11 @@ const DEFAULT_OWNERSHIP_REACQUIRE_TIMEOUT_MS = 20_000;
 /** Shutdown never waits longer than this for a supervision step; late owners close themselves. */
 const OWNERSHIP_SHUTDOWN_WAIT_MS = 2_000;
 
-class OwnershipReacquireTimeout extends Error {}
+class OwnershipReacquireTimeout extends StandalonePowerOwnershipError {
+  constructor() {
+    super('unavailable');
+  }
+}
 
 async function settleWithin(promise: Promise<unknown> | undefined, ms: number): Promise<void> {
   if (!promise) return;
@@ -89,6 +93,7 @@ export class PowerPolicyController {
   private ownershipBlocked = false;
   private ownershipRetryAttempts = 0;
   private notifiedLostOwner?: StandalonePowerOwner;
+  private pendingReacquire?: Promise<StandalonePowerOwner>;
   private readonly ownershipLossListeners = new Set<() => void>();
   private stateMachine: PowerPolicyStateMachine;
   private readonly mutex = new AsyncMutex();
@@ -126,6 +131,7 @@ export class PowerPolicyController {
       throw new Error('Host ownership may only be attached once before controller startup');
     this.owner = owner;
     this.ownershipRecovery = recovery;
+    owner.onLost?.(() => this.notifyOwnershipLost(owner));
   }
 
   /**
@@ -164,16 +170,7 @@ export class PowerPolicyController {
       this.ownershipRetryAttempts = 0;
       return 'owned';
     }
-    if (this.notifiedLostOwner !== lost) {
-      this.notifiedLostOwner = lost;
-      for (const listener of this.ownershipLossListeners) {
-        try {
-          listener();
-        } catch {
-          // A listener never decides ownership.
-        }
-      }
-    }
+    this.notifyOwnershipLost(lost);
     let next: StandalonePowerOwner;
     try {
       next = await this.reacquireWithin(recovery, lost);
@@ -210,13 +207,14 @@ export class PowerPolicyController {
       if (!this.ownershipClosed && !this.stopped && this.owner === lost) {
         this.owner = next;
         adopted = true;
+        next.onLost?.(() => this.notifyOwnershipLost(next));
       }
     } finally {
       release();
     }
     if (!adopted) {
       // Shutdown (or another replacement) won the race; never keep a stray owner.
-      await next.close();
+      await next.close().catch(() => undefined);
       return 'idle';
     }
     const attempts = this.ownershipRetryAttempts;
@@ -231,10 +229,24 @@ export class PowerPolicyController {
     recovery: StandalonePowerOwnershipRecovery,
     lost: StandalonePowerOwner
   ): Promise<StandalonePowerOwner> {
-    const pending = recovery.reacquire(lost);
+    // At most one attempt is ever outstanding. A timed-out attempt keeps running
+    // and the next step awaits that same attempt: a second, overlapping attempt
+    // would see the first one's fresh binding as `superseded` and block forever.
+    let pending = this.pendingReacquire;
+    if (!pending) {
+      const attempt = recovery.reacquire(lost);
+      pending = attempt;
+      this.pendingReacquire = attempt;
+      void attempt.then(
+        () => undefined,
+        () => {
+          if (this.pendingReacquire === attempt) this.pendingReacquire = undefined;
+        }
+      );
+    }
     let timer: NodeJS.Timeout | undefined;
     try {
-      return await Promise.race([
+      const next = await Promise.race([
         pending,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
@@ -244,18 +256,33 @@ export class PowerPolicyController {
           timer.unref?.();
         }),
       ]);
-    } catch (error) {
-      if (error instanceof OwnershipReacquireTimeout) {
-        // A hung server (half-open socket during recovery) must not stall
-        // supervision or shutdown. Whatever it eventually builds is closed.
-        void pending.then(
-          (late) => late.close(),
-          () => undefined
-        );
-      }
-      throw error;
+      // The caller now owns the result: adopt it or close it.
+      if (this.pendingReacquire === pending) this.pendingReacquire = undefined;
+      return next;
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Close whatever an unadopted (timed-out) attempt eventually builds. */
+  private abandonPendingReacquire(): void {
+    const pending = this.pendingReacquire;
+    this.pendingReacquire = undefined;
+    void pending?.then(
+      (late) => late.close().catch(() => undefined),
+      () => undefined
+    );
+  }
+
+  private notifyOwnershipLost(lost: StandalonePowerOwner): void {
+    if (this.notifiedLostOwner === lost) return;
+    this.notifiedLostOwner = lost;
+    for (const listener of this.ownershipLossListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener never decides ownership.
+      }
     }
   }
 
@@ -307,6 +334,7 @@ export class PowerPolicyController {
     if (this.ownershipTimer) clearTimeout(this.ownershipTimer);
     this.ownershipTimer = undefined;
     await settleWithin(this.activeOwnershipCheck, OWNERSHIP_SHUTDOWN_WAIT_MS);
+    this.abandonPendingReacquire();
     await this.owner?.close();
   }
 
@@ -373,6 +401,7 @@ export class PowerPolicyController {
     // An in-flight reacquisition observes `stopped` under the mutex and closes
     // what it built; shutdown waits only briefly for it.
     await settleWithin(this.activeOwnershipCheck, OWNERSHIP_SHUTDOWN_WAIT_MS);
+    this.abandonPendingReacquire();
     if (this.config.mode !== 'off') this.draining = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
