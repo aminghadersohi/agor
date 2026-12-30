@@ -35,6 +35,7 @@ import {
   resolveClaudeOAuthCapability,
   resolveDeploymentAgenticToolPolicy,
   resolveExecutionSecurityMode,
+  resolveExternalLaunchSettings,
   resolveMcpOAuthCallbackUrlsForOrigin,
   resolveMultiTenancyConfig,
 } from '@agor/core/config';
@@ -1004,7 +1005,11 @@ export async function registerServices(ctx: RegisterServicesContext): Promise<Re
     app.service('gateway-channels/app-info').publish(() => []);
 
     app.use('/thread-session-map', createThreadSessionMapService(db));
-    const gatewayService = createGatewayService(db, app);
+    const gatewayService = createGatewayService(
+      db,
+      app,
+      resolveExternalLaunchSettings(config).settings.enabled
+    );
     app.use('/gateway', gatewayService, {
       // Only expose the inbound gateway entrypoint and existing route hook
       // externally. Proactive outbound emits are intentionally invoked through
@@ -2230,6 +2235,19 @@ export async function registerMCPServices(
       throw new MCPCloudIdentityRequiredError('MCP callback relay requires a bound Cloud user');
     return identities[0].subject.slice(5);
   };
+  // `postgresOAuthDeployment` is an *egress* policy: a multi-daemon/hosted
+  // deployment must not let an admin-supplied endpoint turn into daemon-local
+  // outbound traffic. The browser `redirect_uri` is not an egress destination —
+  // it is handed to the provider and resolved by the user's browser — so its
+  // loopback-HTTP policy is the deployment's own callback decision instead.
+  //
+  // This is the same predicate `apps/agor-daemon/src/index.ts` uses to choose
+  // between `standaloneCallbackUrl` (admitted with the loopback-HTTP exception)
+  // and the HA callback (https + public host required) when it populates
+  // `ctx.mcpOAuthCallbackUrl`. Keying it on the database engine instead made a
+  // standalone-on-PostgreSQL deployment reject the very callback its own
+  // configuration layer had already admitted.
+  const allowLoopbackOAuthRedirectUri = ctx.deployment.mode !== 'ha';
   const durableOAuthFlows =
     ctx.mcpOAuthPendingFlowAuthority ??
     (postgresOAuthDeployment ? new MCPOAuthPendingFlowAuthority(db) : null);
