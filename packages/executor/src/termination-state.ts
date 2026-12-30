@@ -1,4 +1,7 @@
-export type AgorAbortCause = 'coordinator_termination' | 'sdk_health_failure';
+export type AgorAbortCause =
+  | 'coordinator_termination'
+  | 'sdk_health_failure'
+  | 'executor_interrupted';
 
 const abortCauses = new WeakMap<AbortController, AgorAbortCause>();
 const cleanupUnverified = new WeakSet<AbortController>();
