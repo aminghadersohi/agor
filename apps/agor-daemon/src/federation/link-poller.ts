@@ -17,6 +17,7 @@ import {
   FederationPeerClient,
   type FederationPeerClientOptions,
   FederationPeerError,
+  sanitizeRemoteDetail,
 } from './peer-client.js';
 
 /** Poll cadence while a remote Task is live, and the back-off while a peer is unreachable. */
@@ -56,7 +57,7 @@ export function decidePollOutcome(input: {
     return {
       // Keep the last known remote state when a single poll fails.
       status: code === 'unreachable' ? 'unreachable' : input.previous,
-      last_error: `${code}: ${error.message}`.slice(0, 300),
+      last_error: sanitizeRemoteDetail(`${code}: ${error.message}`),
       next_poll_at: expired
         ? null
         : new Date(input.now.getTime() + FEDERATION_UNREACHABLE_BACKOFF_MS),

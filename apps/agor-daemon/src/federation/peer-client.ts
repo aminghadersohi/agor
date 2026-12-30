@@ -32,6 +32,8 @@ export interface FederationPeerClientOptions {
   /** Probe/poll timeout. Branch creation uses {@link branchTimeoutMs}. */
   timeoutMs?: number;
   branchTimeoutMs?: number;
+  /** Session creation runs the peer's prompt admission; slower than a probe. */
+  sessionTimeoutMs?: number;
 }
 
 export interface RemoteRepoMatch {
@@ -42,11 +44,17 @@ export interface RemoteRepoMatch {
 }
 
 const MAX_ERROR_DETAIL = 300;
+/** Upper bound on any peer response body; a federation reply is a few KiB. */
+export const MAX_PEER_RESPONSE_BYTES = 1024 * 1024;
 
-/** Bounded, single-line detail. Strips anything that looks like a personal key. */
+/**
+ * Bounded, single-line detail. Strips anything that looks like a personal key
+ * and URL userinfo (`https://user:token@host`), which a git remote can carry.
+ */
 export function sanitizeRemoteDetail(text: string): string {
   return text
     .replace(/agor_sk_[A-Za-z0-9_-]+/g, 'agor_sk_[redacted]')
+    .replace(/(\/\/)[^/@\s]+@/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, MAX_ERROR_DETAIL);
@@ -83,6 +91,23 @@ export function canonicalRepoIdentity(url: string | null | undefined): string | 
   return `${host}/${normalizedPath}`.toLowerCase();
 }
 
+/**
+ * Link-local and cloud instance-metadata endpoints are never federation peers.
+ * LAN (RFC 1918) and loopback addresses stay allowed: that is the feature.
+ * Hostnames are checked literally; peers are admin-configured, so this is a
+ * guard against a mistyped or hostile URL, not a DNS-rebinding defense.
+ */
+function isForbiddenPeerHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'metadata.google.internal' || host === 'metadata') return true;
+  if (/^169\.254\./.test(host)) return true;
+  if (/^fe[89ab][0-9a-f]?:/.test(host)) return true;
+  if (host === 'fd00:ec2::254') return true;
+  // IPv4-mapped IPv6 form of a link-local address.
+  if (/^::ffff:(169\.254\.|a9fe:)/.test(host)) return true;
+  return false;
+}
+
 /** Peer base URL: http(s) origin plus optional path, no credentials/query/fragment. */
 export function normalizePeerBaseUrl(value: string): string {
   let parsed: URL;
@@ -97,7 +122,49 @@ export function normalizePeerBaseUrl(value: string): string {
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error('Peer URL must not contain credentials, a query, or a fragment');
   }
+  if (isForbiddenPeerHost(parsed.hostname)) {
+    throw new Error('Peer URL must not point at a link-local or instance-metadata address');
+  }
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
+/**
+ * Reads a peer response body up to {@link MAX_PEER_RESPONSE_BYTES}. The request
+ * timeout signal also bounds the read; this bounds memory.
+ */
+export async function readBoundedText(
+  response: Response,
+  maxBytes = MAX_PEER_RESPONSE_BYTES
+): Promise<string> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new FederationPeerError('bad_response', 'Peer response is too large');
+  }
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new FederationPeerError('bad_response', 'Peer response is too large');
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (error instanceof FederationPeerError) throw error;
+    const timedOut = error instanceof Error && error.name === 'TimeoutError';
+    throw new FederationPeerError(
+      'unreachable',
+      timedOut ? 'Peer did not respond in time' : 'Peer response was interrupted'
+    );
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function parseJsonRpcBody(contentType: string | null, body: string): unknown {
@@ -151,6 +218,7 @@ export class FederationPeerClient {
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
   private readonly branchTimeoutMs: number;
+  private readonly sessionTimeoutMs: number;
   private rpcId = 0;
 
   constructor(options: FederationPeerClientOptions) {
@@ -159,6 +227,7 @@ export class FederationPeerClient {
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.branchTimeoutMs = options.branchTimeoutMs ?? 180_000;
+    this.sessionTimeoutMs = options.sessionTimeoutMs ?? 60_000;
   }
 
   private async request(path: string, init: RequestInit, timeoutMs: number): Promise<Response> {
@@ -170,6 +239,9 @@ export class FederationPeerClient {
           ...(init.headers as Record<string, string> | undefined),
           Authorization: `Bearer ${this.apiKey}`,
         },
+        // A redirect could carry the bearer key to another origin or downgrade
+        // to plain http; a peer that redirects is misconfigured.
+        redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
@@ -200,8 +272,9 @@ export class FederationPeerClient {
         `Peer ${path} returned HTTP ${response.status}`
       );
     }
+    const text = await readBoundedText(response);
     try {
-      return await response.json();
+      return JSON.parse(text);
     } catch {
       throw new FederationPeerError('bad_response', `Peer ${path} returned non-JSON`);
     }
@@ -253,7 +326,7 @@ export class FederationPeerClient {
       },
       timeoutMs
     );
-    const text = await response.text();
+    const text = await readBoundedText(response);
     if (!response.ok && !text) {
       throw new FederationPeerError('bad_response', `Peer MCP returned HTTP ${response.status}`);
     }
@@ -368,12 +441,16 @@ export class FederationPeerClient {
     const result = await this.callTool<{
       session?: { session_id?: string };
       taskId?: string;
-    }>('agor_sessions_create', {
-      branchId: input.branchId,
-      initialPrompt: input.prompt,
-      ...(input.title ? { title: input.title } : {}),
-      ...(input.agenticTool ? { agenticTool: input.agenticTool } : {}),
-    }).catch((error: unknown) => {
+    }>(
+      'agor_sessions_create',
+      {
+        branchId: input.branchId,
+        initialPrompt: input.prompt,
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.agenticTool ? { agenticTool: input.agenticTool } : {}),
+      },
+      this.sessionTimeoutMs
+    ).catch((error: unknown) => {
       if (error instanceof FederationPeerError && error.code === 'remote_error') {
         throw new FederationPeerError('session_failed', error.message);
       }

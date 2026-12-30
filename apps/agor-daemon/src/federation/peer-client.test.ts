@@ -3,7 +3,9 @@ import {
   canonicalRepoIdentity,
   FederationPeerClient,
   FederationPeerError,
+  MAX_PEER_RESPONSE_BYTES,
   normalizePeerBaseUrl,
+  readBoundedText,
   sanitizeRemoteDetail,
   toLinkStatus,
 } from './peer-client';
@@ -113,6 +115,8 @@ describe('FederationPeerClient', () => {
       expect((call.init?.headers as Record<string, string> | undefined)?.Authorization).toBe(
         `Bearer ${KEY}`
       );
+      // Never follow a redirect that could carry the key elsewhere.
+      expect(call.init?.redirect).toBe('error');
     }
   });
 
@@ -256,5 +260,41 @@ describe('helpers', () => {
 
   it('bounds remote detail to one short line', () => {
     expect(sanitizeRemoteDetail(`a\n\nb ${'x'.repeat(1000)}`)).toHaveLength(300);
+  });
+
+  it('strips URL userinfo such as a token in a git remote', () => {
+    expect(
+      sanitizeRemoteDetail('no repo for https://x-access-token:ghp_secret@github.com/o/r')
+    ).toBe('no repo for https://github.com/o/r');
+  });
+
+  it('rejects link-local and instance-metadata peer URLs but allows LAN and loopback', () => {
+    for (const url of [
+      'http://169.254.169.254/latest',
+      'http://[fe80::1]:3030',
+      'http://[fd00:ec2::254]',
+      'http://metadata.google.internal',
+      'http://[::ffff:169.254.169.254]',
+    ]) {
+      expect(() => normalizePeerBaseUrl(url), url).toThrow(/link-local|metadata/);
+    }
+    expect(normalizePeerBaseUrl('http://192.168.1.20:3030')).toBe('http://192.168.1.20:3030');
+    expect(normalizePeerBaseUrl('http://127.0.0.1:3030')).toBe('http://127.0.0.1:3030');
+  });
+
+  it('caps the response body size', async () => {
+    const big = new Response('x'.repeat(64), { headers: { 'content-length': '64' } });
+    await expect(readBoundedText(big, 32)).rejects.toMatchObject({ code: 'bad_response' });
+    const streamed = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('x'.repeat(40)));
+          controller.close();
+        },
+      })
+    );
+    await expect(readBoundedText(streamed, 32)).rejects.toThrow(/too large/);
+    expect(await readBoundedText(new Response('ok'))).toBe('ok');
+    expect(MAX_PEER_RESPONSE_BYTES).toBe(1024 * 1024);
   });
 });
