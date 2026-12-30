@@ -392,7 +392,8 @@ If you continue to see authentication errors, please contact your Agor administr
 
     let setupResult: Awaited<ReturnType<typeof setupQuery>>;
     try {
-      if (taskId && (await this.previousTaskInterrupted(sessionId, taskId))) {
+      const augmented = taskId && (await this.previousTaskInterrupted(sessionId, taskId));
+      if (augmented) {
         prompt = `${TEARDOWN_NOTE}\n\n${prompt}`;
       }
       setupResult = await this.createQuery(sessionId, prompt, {
@@ -400,7 +401,8 @@ If you continue to see authentication errors, please contact your Agor administr
         permissionMode,
         resume: options.resume,
         abortController,
-        promptOrigin,
+        // Never label synthesized context as authenticated human input.
+        promptOrigin: augmented ? undefined : promptOrigin,
       });
     } catch (error) {
       if (error instanceof MissingTranscript) throw error;
@@ -528,6 +530,14 @@ If you continue to see authentication errors, please contact your Agor administr
           iteration = await readNext();
         }
 
+        // A wedged read can outlast an explicit Stop. Do not attribute that
+        // cancellation to the executor just because our timer won the race.
+        if (iteration === AWAIT_TIMEOUT && abortController?.signal.aborted && !executorAborted()) {
+          clearBackgroundTaskActivity();
+          result.releaseInput();
+          yield { type: 'stopped' };
+          break;
+        }
         if (heldZeroTurnResult && (iteration === AWAIT_TIMEOUT || iteration.done)) {
           // Our prompt's turn never started after the held zero-turn result:
           // settle on it through the normal path (zero-turn failure) rather

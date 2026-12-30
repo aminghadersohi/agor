@@ -734,6 +734,45 @@ describe('ClaudePromptService background task query lifetime', () => {
     }
   });
 
+  it('does not relabel an explicit Stop when a held read times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const query = fakeQuery(async function* (closed) {
+        yield taskStarted('pending');
+        yield sdkResult('parent');
+        markAgorAbortCause(controller, 'coordinator_termination');
+        controller.abort();
+        await closed;
+      });
+      vi.mocked(setupQuery).mockResolvedValue({
+        query: query as never,
+        resolvedModel: 'claude-sonnet-4-6',
+        getStderrMetadata: () => ({ hasStderr: false, byteLength: 0 }),
+      });
+      const events = [];
+      const drained = (async () => {
+        for await (const event of service().promptSessionStreaming(
+          sessionId,
+          'prompt',
+          undefined,
+          undefined,
+          undefined,
+          controller
+        )) {
+          if (event.type === 'stopped' || (event.type === 'sdk_event' && event.sdkType === 'agor'))
+            events.push(event.type);
+        }
+      })();
+      await vi.advanceTimersByTimeAsync(ClaudePromptService.BACKGROUND_TASK_ACTIVE_TIMEOUT_MS + 1);
+      await drained;
+      expect(events).toEqual(['stopped']);
+      expect(query.releaseInput).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('settles the turn when a background task never emits a terminal notification', async () => {
     // Production hang (#2288 follow-up): the model turn produced its `result`,
     // but a background task stayed `task_started` forever with no
@@ -1226,10 +1265,21 @@ describe('ClaudePromptService background task query lifetime', () => {
           getStderrMetadata: () => ({ hasStderr: false, byteLength: 0 }),
         });
         const instance = service({ findRecentBySessionId: async () => history });
-        for await (const _ of instance.promptSessionStreaming(sessionId, 'prompt', id as TaskID)) {
+        for await (const _ of instance.promptSessionStreaming(
+          sessionId,
+          'prompt',
+          id as TaskID,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { kind: 'human' }
+        )) {
           /* drain */
         }
-        return vi.mocked(setupQuery).mock.calls.at(-1)?.[1];
+        const call = vi.mocked(setupQuery).mock.calls.at(-1);
+        expect(call?.[3]?.promptOrigin).toEqual(id === 'next' ? undefined : { kind: 'human' });
+        return call?.[1];
       };
       expect(await run('unrelated')).toBe('prompt');
       history.unshift(marker);
