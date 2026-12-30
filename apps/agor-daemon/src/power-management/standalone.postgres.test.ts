@@ -563,6 +563,10 @@ describe.skipIf(!url || process.env.AGOR_DB_DIALECT !== 'postgresql')(
         );
         await tx.execute(sql`SELECT pg_terminate_backend(${binding.pid})`);
       });
+      // Termination is asynchronous: wait until the server released the owner's lock.
+      await inTenant(s.tenant, (tx) =>
+        tx.execute(sql`SELECT pg_advisory_xact_lock(${OWNER_LOCK_FAMILY}, hashtext(${s.tenant}))`)
+      );
       await expect(tick(now + 3600000)).rejects.toThrow(/ownership unavailable/);
       expect(
         await inTenant(s.tenant, (tx) =>
@@ -805,6 +809,28 @@ describe.skipIf(!url || process.env.AGOR_DB_DIALECT !== 'postgresql')(
         await c.stop();
         await c.closeOwnership();
       }
+    });
+
+    it("recognizes its own chain's interrupted binding but never another acquire's", async () => {
+      const s = await seed();
+      const first = await acquire(s.tenant);
+      await dropAuthorityBackend(s.tenant);
+      // Stands in for an attempt whose COMMIT landed but whose result was never adopted.
+      const unadopted = await StandalonePowerOwner.reacquire(url!, HOST_A, first);
+      owners.push(unadopted);
+      await dropAuthorityBackend(s.tenant);
+      const recovered = await StandalonePowerOwner.reacquire(url!, HOST_A, first);
+      owners.push(recovered);
+      await expect(
+        inTenant(s.tenant, (tx) => StandalonePowerOwner.assertAdmission(tx, recovered))
+      ).resolves.toBeUndefined();
+      // A separate acquire is a different chain, even in this process.
+      await dropAuthorityBackend(s.tenant);
+      const other = await acquire(s.tenant);
+      await other.close();
+      await expect(StandalonePowerOwner.reacquire(url!, HOST_A, recovered)).rejects.toMatchObject({
+        reason: 'superseded',
+      });
     });
 
     it('settles a reacquire against a half-open server instead of hanging', async () => {

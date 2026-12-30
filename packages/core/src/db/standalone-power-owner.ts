@@ -96,8 +96,8 @@ function parseBinding(raw: string | null): Binding | null {
  *
  * `reacquire` builds a NEW instance after the same process lost its connection
  * (e.g. PostgreSQL crash recovery on the bound host). It goes through the same
- * EXCLUSIVE acquisition and additionally requires the durable binding to still
- * name the lost instance's boot, so a daemon that took ownership in between is
+ * EXCLUSIVE acquisition and additionally requires the durable binding to name a
+ * boot this ownership chain wrote, so a daemon that took ownership in between is
  * never displaced (`superseded`, permanent).
  */
 class OwnershipProbeTimeout extends Error {}
@@ -110,7 +110,13 @@ export class StandalonePowerOwner {
     private readonly client: ReturnType<typeof postgres>,
     private readonly connection: Awaited<ReturnType<ReturnType<typeof postgres>['reserve']>>,
     readonly tenantId: string,
-    private readonly binding: Binding
+    private readonly binding: Binding,
+    /**
+     * Every boot this ownership chain (one acquire plus its reacquisitions)
+     * ever wrote, including attempts interrupted after their commit landed.
+     * Process-local and never persisted; a separate acquire starts a new chain.
+     */
+    private readonly lineage: Set<string>
   ) {}
 
   get status(): 'owned' | 'lost' {
@@ -122,13 +128,13 @@ export class StandalonePowerOwner {
     tenantId: string,
     hostId: string
   ): Promise<StandalonePowerOwner> {
-    return StandalonePowerOwner.acquireBinding(url, tenantId, hostId);
+    return StandalonePowerOwner.acquireBinding(url, tenantId, hostId, new Set());
   }
 
   /**
    * Same-process recovery after the authority connection was lost. Closes the
    * lost instance first (releasing any lock its backend may still hold), then
-   * acquires a fresh boot only if the durable binding is still `previous`'s.
+   * acquires a fresh boot only if the durable binding is still this chain's.
    */
   static async reacquire(
     url: string,
@@ -141,7 +147,8 @@ export class StandalonePowerOwner {
       url,
       previous.tenantId,
       hostId,
-      previous.binding,
+      previous.lineage,
+      true,
       options.deadlineMs ?? REACQUIRE_DEADLINE_MS
     );
   }
@@ -150,7 +157,8 @@ export class StandalonePowerOwner {
     url: string,
     tenantId: string,
     hostId: string,
-    expected?: Binding,
+    lineage: Set<string>,
+    continuing = false,
     deadlineMs?: number
   ): Promise<StandalonePowerOwner> {
     // The only connection is the reserved authority backend. postgres.js never
@@ -193,7 +201,8 @@ export class StandalonePowerOwner {
       client,
       tenantId,
       hostId,
-      expected,
+      lineage,
+      continuing,
       (owner) => {
         built = owner;
         if (closed) owner.markLost();
@@ -217,7 +226,8 @@ export class StandalonePowerOwner {
     client: ReturnType<typeof postgres>,
     tenantId: string,
     hostId: string,
-    expected: Binding | undefined,
+    lineage: Set<string>,
+    continuing: boolean,
     onBuilt: (owner: StandalonePowerOwner) => void
   ): Promise<StandalonePowerOwner> {
     {
@@ -238,22 +248,17 @@ export class StandalonePowerOwner {
         parseBinding(
           await repository.getPlain(STANDALONE_POWER_OWNER_NAMESPACE, STANDALONE_POWER_OWNER_KEY)
         );
-      // Reacquisition only continues the lost instance's own durable binding.
+      // Reacquisition only continues a durable binding this chain wrote. Any
+      // other boot means another daemon (or another acquire) took ownership.
       const assertStillOurs = (previous: Binding | null) => {
-        if (
-          expected &&
-          (!previous ||
-            previous.boot !== expected.boot ||
-            previous.pid !== expected.pid ||
-            previous.backendStarted !== expected.backendStarted)
-        ) {
+        if (continuing && (!previous || !lineage.has(previous.boot))) {
           throw new StandalonePowerOwnershipError('superseded');
         }
       };
       if (!lock.acquired || typeof lock.started !== 'string') {
         // A read needs no lock: a live competitor that re-bound ownership is
         // reported as superseded at once instead of looking transiently busy.
-        if (expected)
+        if (continuing)
           await runWithTenantContext(tenantId, async () => assertStillOurs(await readBinding()));
         throw new StandalonePowerOwnershipError('busy');
       }
@@ -270,6 +275,9 @@ export class StandalonePowerOwner {
           pid: Number(lock.pid),
           backendStarted: String(lock.started),
         };
+        // Recorded before the write: if this attempt is interrupted after its
+        // COMMIT lands, the next attempt must still recognize the binding.
+        lineage.add(binding.boot);
         await repository.set({
           namespace: STANDALONE_POWER_OWNER_NAMESPACE,
           key: STANDALONE_POWER_OWNER_KEY,
@@ -279,7 +287,7 @@ export class StandalonePowerOwner {
         await connection`SELECT pg_advisory_lock_shared(${STANDALONE_POWER_OWNER_LOCK_FAMILY}, hashtext(${tenantId}))`;
         await connection`COMMIT`;
         await connection`SELECT pg_advisory_unlock(${STANDALONE_POWER_OWNER_LOCK_FAMILY}, hashtext(${tenantId}))`;
-        return new StandalonePowerOwner(client, connection, tenantId, binding);
+        return new StandalonePowerOwner(client, connection, tenantId, binding, lineage);
       });
       onBuilt(owner);
       return owner;
