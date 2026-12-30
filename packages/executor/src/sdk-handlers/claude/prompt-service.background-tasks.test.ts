@@ -575,6 +575,13 @@ describe('ClaudePromptService background task query lifetime', () => {
       );
       expect(resultIds(events)).toEqual(['real-result']);
       expect(JSON.stringify(events)).not.toContain(SAFE_ZERO_TURN_PROVIDER_RESULT_MESSAGE);
+      // Only the fork hold keeps the zero-turn result in the aggregate; the
+      // orphan hold drops it. This pins which hold fired.
+      expect(events.find((event) => event.type === 'result')?.raw_sdk_message).toMatchObject({
+        num_turns: 1,
+        duration_ms: 109,
+        usage: { input_tokens: 20 },
+      });
     });
   });
 
