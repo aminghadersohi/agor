@@ -1546,6 +1546,22 @@ export interface AgorMultiTenancySettings {
   trusted_header?: string;
 }
 
+/**
+ * Fork LAN federation cleanup windows. See `context/concepts/federation.md`.
+ * Nothing is ever deleted on the origin; these only drive archiving on peers.
+ */
+export interface AgorFederationSettings {
+  /** Origin: hours after a dispatched Task ends before its peer branch is archived. Default 24. */
+  remote_cleanup_after_hours?: number;
+  /**
+   * Origin: days after the Task ended after which a peer branch held for a pull
+   * request, commits, or later activity is archived anyway. Default 7.
+   */
+  remote_keep_max_days?: number;
+  /** Peer: days a branch received for a dispatch must be idle before it is archived. Default 3. */
+  received_idle_cleanup_days?: number;
+}
+
 /** Canonical upload storage and lifecycle settings. */
 export interface AgorUploadSettings {
   /**
@@ -1710,6 +1726,9 @@ export interface AgorConfig {
 
   /** Upload storage and lifecycle policy. */
   uploads?: AgorUploadSettings;
+
+  /** Fork LAN federation cleanup windows. */
+  federation?: AgorFederationSettings;
 }
 
 /**
@@ -1731,4 +1750,5 @@ export type ConfigKey =
   | `telemetry.${keyof AgorTelemetrySettings}`
   | `metrics.${keyof AgorMetricsSettings}`
   | `multi_tenancy.${keyof AgorMultiTenancySettings}`
-  | `uploads.${keyof AgorUploadSettings}`;
+  | `uploads.${keyof AgorUploadSettings}`
+  | `federation.${keyof AgorFederationSettings}`;

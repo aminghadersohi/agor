@@ -122,6 +122,32 @@ export interface FederationSessionLink {
   updated_at: string;
   last_polled_at: string | null;
   next_poll_at: string | null;
+  /** When the remote Task was first seen in a terminal state. */
+  terminal_at: string | null;
+  /** Remote branch cleanup on the peer; null until the link is terminal. */
+  cleanup_state: FederationCleanupState | null;
+  /** Why cleanup is waiting, kept, or how it finished. Bounded and redacted. */
+  cleanup_reason: string | null;
+  cleanup_attempts: number;
+  cleaned_at: string | null;
+}
+
+/**
+ * Remote branch cleanup, owned by the origin. `pending`: waiting for the
+ * terminal window or retrying; `kept`: held because the remote branch may hold
+ * work (pull request, commits, later activity); `cleaned`: archived on the
+ * peer, or already gone there. The origin never deletes anything locally.
+ */
+export const FEDERATION_CLEANUP_STATES = ['pending', 'kept', 'cleaned'] as const;
+export type FederationCleanupState = (typeof FEDERATION_CLEANUP_STATES)[number];
+
+/**
+ * Peer-side marker written into `custom_context` of a branch created for a
+ * federation dispatch, so the receiving daemon can archive it when idle.
+ */
+export const FEDERATION_DISPATCH_CONTEXT_KEY = 'federation_dispatch';
+export interface FederationDispatchMarker {
+  received_at: string;
 }
 
 export interface FederationDispatchRequest {

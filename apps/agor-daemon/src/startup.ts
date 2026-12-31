@@ -1,4 +1,5 @@
 import { FederationLinkPoller } from './federation/link-poller.js';
+import { FederationReceivedBranchSweeper } from './federation/received-sweep.js';
 import { ScheduleFailureNotificationWorker } from './services/schedule-failure-notifications.js';
 /**
  * Startup & Shutdown
@@ -17,6 +18,7 @@ import {
   resolveDeploymentAgenticToolPolicy,
   resolveDispatchConnectTimeoutMs,
   resolveExecutorHeartbeatConfig,
+  resolveFederationCleanupSettings,
   resolveMultiTenancyConfig,
   resolveRestartRecoverySettings,
   usesExternalBranchExecutor,
@@ -1015,9 +1017,29 @@ export async function startup(ctx: StartupContext): Promise<void> {
   // Fork LAN federation: polls peers for the status of Sessions dispatched there.
   // Single-tenant only (the routes refuse outbound peer calls otherwise), so a
   // multi-tenant daemon never runs system-scope link discovery.
+  // The same loop archives cleaned-up remote branches on peers (origin side)
+  // and idle branches this daemon received for a dispatch (peer side).
+  const federationCleanup = resolveFederationCleanupSettings(config.federation);
   const federationLinkPoller =
     queueMultiTenancy.mode === 'static'
-      ? new FederationLinkPoller(db, { tenantId: queueMultiTenancy.static_tenant_id })
+      ? new FederationLinkPoller(db, {
+          tenantId: queueMultiTenancy.static_tenant_id,
+          cleanup: federationCleanup,
+          receivedSweep: new FederationReceivedBranchSweeper(
+            db,
+            {
+              archive: (branchId, filesystemAction, params) =>
+                app
+                  .service('/branches/:id/archive-or-delete')
+                  .create({ metadataAction: 'archive', filesystemAction }, params),
+            },
+            {
+              tenantId: queueMultiTenancy.static_tenant_id,
+              idleMs: federationCleanup.receivedIdleCleanupMs,
+              keepMaxMs: federationCleanup.remoteKeepMaxMs,
+            }
+          ),
+        })
       : undefined;
   federationLinkPoller?.start();
 

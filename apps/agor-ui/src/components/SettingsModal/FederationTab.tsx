@@ -24,7 +24,12 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { refreshFederation, useFederation } from '../../hooks/useFederation';
 import { useThemedMessage } from '../../utils/message';
-import { formatPeerCapacity, linkStatusColor } from '../Federation/federationPresentation';
+import {
+  cleanupStateColor,
+  cleanupStateLabel,
+  formatPeerCapacity,
+  linkStatusColor,
+} from '../Federation/federationPresentation';
 import { FIELD_WIDTHS } from './panelPrimitives';
 
 interface FederationTabProps {
@@ -317,6 +322,25 @@ export function FederationTab({ client, currentUser }: FederationTabProps) {
                   )}
                 </Space>
               ),
+            },
+            {
+              title: 'Peer branch',
+              key: 'cleanup',
+              render: (_, link) =>
+                link.cleanup_state ? (
+                  <Space direction="vertical" size={0}>
+                    <Tag color={cleanupStateColor(link.cleanup_state)}>
+                      {cleanupStateLabel(link.cleanup_state)}
+                    </Tag>
+                    {link.cleanup_reason && (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {link.cleanup_reason}
+                      </Typography.Text>
+                    )}
+                  </Space>
+                ) : (
+                  <Typography.Text type="secondary">—</Typography.Text>
+                ),
             },
             {
               title: '',

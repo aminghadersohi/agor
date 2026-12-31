@@ -4432,6 +4432,12 @@ export const federationSessionLinks = pgTable(
     updated_at: t.timestamp('updated_at').notNull(),
     last_polled_at: t.timestamp('last_polled_at'),
     next_poll_at: t.timestamp('next_poll_at'),
+    // 9038: remote branch cleanup on the peer (see context/concepts/federation.md).
+    terminal_at: t.timestamp('terminal_at'),
+    cleanup_state: text('cleanup_state'),
+    cleanup_reason: text('cleanup_reason'),
+    cleanup_attempts: integer('cleanup_attempts').notNull().default(0),
+    cleaned_at: t.timestamp('cleaned_at'),
   },
   (table) => ({
     pollIdx: index('federation_session_links_poll_idx').on(table.next_poll_at, table.link_id),

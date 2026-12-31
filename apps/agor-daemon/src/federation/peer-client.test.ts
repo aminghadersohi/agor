@@ -342,6 +342,58 @@ describe('FederationPeerClient', () => {
   });
 });
 
+describe('FederationPeerClient cleanup calls', () => {
+  it('reads branch state and maps a missing branch', async () => {
+    const { client } = fakePeer({
+      agor_branches_get: (args) =>
+        args.branchId === 'gone'
+          ? toolResponse("No record found for id 'gone'", { isError: true })
+          : toolResponse({
+              archived: false,
+              pull_request_url: 'https://github.com/org/repo/pull/3',
+              sessions: [
+                { session_id: 's1', status: 'idle', last_updated: '2026-12-30T00:00:00Z' },
+              ],
+            }),
+    });
+    expect(await client.getBranch('b1')).toEqual({
+      missing: false,
+      archived: false,
+      pull_request_url: 'https://github.com/org/repo/pull/3',
+      sessions: [{ session_id: 's1', status: 'idle', last_updated: '2026-12-30T00:00:00Z' }],
+    });
+    expect(await client.getBranch('gone')).toMatchObject({ missing: true });
+  });
+
+  it('reads task git state, archives with the peer default, and writes the dispatch marker', async () => {
+    const { client, calls } = fakePeer({
+      agor_tasks_get: () =>
+        toolResponse({ status: 'completed', git_state: { sha_at_start: 'a', sha_at_end: 'b' } }),
+      agor_branches_archive: () => toolResponse({ success: true }),
+      agor_branches_update: () => toolResponse({ branch: {} }),
+    });
+    expect(await client.getTask('t1')).toEqual({
+      status: 'completed',
+      sha_at_start: 'a',
+      sha_at_end: 'b',
+    });
+    await client.archiveBranch('b1');
+    await client.markDispatchedBranch('b1', { received_at: '2026-12-30T00:00:00Z' });
+    expect(calls.map((call) => [call.tool, call.args])).toEqual([
+      ['agor_tasks_get', { taskId: 't1' }],
+      // No filesystemAction: the peer cleans when its policy allows, else preserves.
+      ['agor_branches_archive', { branchId: 'b1' }],
+      [
+        'agor_branches_update',
+        {
+          branchId: 'b1',
+          customContext: { federation_dispatch: { received_at: '2026-12-30T00:00:00Z' } },
+        },
+      ],
+    ]);
+  });
+});
+
 describe('helpers', () => {
   it('maps only known remote task states', () => {
     expect(toLinkStatus('running')).toBe('running');

@@ -2,6 +2,7 @@ import { assertNoEgress } from '../../../../packages/core/src/test/no-egress';
 
 assertNoEgress();
 
+import { resolveFederationCleanupSettings } from '@agor/core/config';
 import {
   BranchRepository,
   createTenantScopedDatabaseProxy,
@@ -22,12 +23,20 @@ import { describe, expect, vi } from 'vitest';
 import type { Database } from '../../../../packages/core/src/db/client';
 import { dbTest } from '../../../../packages/core/src/db/test-helpers';
 import {
+  decideArchiveResult,
+  decideCleanup,
   decidePollOutcome,
+  FEDERATION_CLEANUP_RETRY_BASE_MS,
   FEDERATION_POLL_GIVE_UP_MS,
   FEDERATION_POLL_INTERVAL_MS,
   FederationLinkPoller,
 } from './link-poller';
-import { type FederationPeerClient, FederationPeerError } from './peer-client';
+import {
+  type FederationPeerClient,
+  FederationPeerError,
+  type RemoteBranchSnapshot,
+  type RemoteTaskSnapshot,
+} from './peer-client';
 import { FederationService, parseDispatchRequest, parsePeerInput } from './service';
 
 const TENANT = 'default';
@@ -43,7 +52,24 @@ type FakeClient = Pick<
   | 'createBranch'
   | 'createSession'
   | 'getTaskStatus'
+  | 'getTask'
+  | 'getBranch'
+  | 'archiveBranch'
+  | 'markDispatchedBranch'
 >;
+
+const BASE_SHA = 'a'.repeat(40);
+const IDLE_BRANCH: RemoteBranchSnapshot = {
+  missing: false,
+  archived: false,
+  pull_request_url: null,
+  sessions: [{ session_id: REMOTE_SESSION_ID, status: 'idle', last_updated: null }],
+};
+const CLEAN_TASK: RemoteTaskSnapshot = {
+  status: 'completed',
+  sha_at_start: BASE_SHA,
+  sha_at_end: BASE_SHA,
+};
 
 function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
   return {
@@ -65,6 +91,10 @@ function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
     createBranch: vi.fn(async () => ({ branch_id: 'remote-branch' })),
     createSession: vi.fn(async () => ({ session_id: REMOTE_SESSION_ID, task_id: 'remote-task' })),
     getTaskStatus: vi.fn(async () => 'running' as const),
+    getTask: vi.fn(async () => CLEAN_TASK),
+    getBranch: vi.fn(async () => IDLE_BRANCH),
+    archiveBranch: vi.fn(async () => {}),
+    markDispatchedBranch: vi.fn(async () => {}),
     ...overrides,
   };
 }
@@ -415,9 +445,15 @@ describe('FederationLinkPoller', () => {
     const polled = await f.scoped((unit) =>
       new FederationSessionLinkRepository(unit).findById(link.link_id)
     );
-    expect(polled).toMatchObject({ status: 'completed', next_poll_at: null });
-    // Terminal links are no longer due.
+    // Terminal: status polling stops and cleanup is scheduled 24h out.
+    expect(polled).toMatchObject({
+      status: 'completed',
+      terminal_at: '2026-12-30T12:01:00.000Z',
+      next_poll_at: '2026-12-31T12:01:00.000Z',
+      cleanup_state: 'pending',
+    });
     expect(await poller.checkOnce()).toBe(0);
+    expect(client.getBranch).not.toHaveBeenCalled();
   });
 
   dbTest('marks links unreachable when their peer is disabled', async ({ db: raw }) => {
@@ -442,4 +478,243 @@ describe('FederationLinkPoller', () => {
       await f.scoped((unit) => new FederationSessionLinkRepository(unit).findById(link.link_id))
     ).toMatchObject({ status: 'unreachable' });
   });
+});
+
+describe('decideCleanup', () => {
+  const settings = resolveFederationCleanupSettings(undefined);
+  const terminalAt = new Date('2026-12-30T12:00:00Z');
+  const at = (hours: number) => new Date(terminalAt.getTime() + hours * 60 * 60_000);
+  const base = { terminalAt, settings, attempts: 0, remoteSessionId: REMOTE_SESSION_ID };
+
+  it('waits, without calling the peer, until the window opens', () => {
+    expect(decideCleanup({ ...base, now: at(23) })).toEqual({
+      action: 'wait',
+      cleanup_state: 'pending',
+      cleanup_reason: 'waiting for the cleanup window',
+      next_poll_at: at(24),
+    });
+    // Even with an observation in hand, nothing happens before the window.
+    expect(
+      decideCleanup({ ...base, now: at(23), observed: { branch: IDLE_BRANCH, task: CLEAN_TASK } })
+        .action
+    ).toBe('wait');
+  });
+
+  it('archives an idle branch with no work at 24h', () => {
+    expect(
+      decideCleanup({ ...base, now: at(24), observed: { branch: IDLE_BRANCH, task: CLEAN_TASK } })
+    ).toMatchObject({ action: 'archive', cleanup_reason: 'cleanup window reached' });
+  });
+
+  it('keeps a branch with a pull request or commits until the keep window ends', () => {
+    const withPr = { ...IDLE_BRANCH, pull_request_url: 'https://github.com/org/repo/pull/1' };
+    const kept = decideCleanup({
+      ...base,
+      now: at(30),
+      observed: { branch: withPr, task: CLEAN_TASK },
+    });
+    expect(kept).toMatchObject({ action: 'wait', cleanup_state: 'kept' });
+    expect(kept.cleanup_reason).toContain('pull request');
+    expect(kept.next_poll_at!.getTime()).toBeGreaterThan(at(30).getTime());
+
+    const committed = decideCleanup({
+      ...base,
+      now: at(30),
+      observed: { branch: IDLE_BRANCH, task: { ...CLEAN_TASK, sha_at_end: 'b'.repeat(40) } },
+    });
+    expect(committed.cleanup_reason).toContain('commits beyond its base');
+    const dirty = decideCleanup({
+      ...base,
+      now: at(30),
+      observed: { branch: IDLE_BRANCH, task: { ...CLEAN_TASK, sha_at_end: `${BASE_SHA}-dirty` } },
+    });
+    expect(dirty.cleanup_reason).toContain('uncommitted');
+    // Unknown commit state is kept too (conservative).
+    expect(
+      decideCleanup({ ...base, now: at(30), observed: { branch: IDLE_BRANCH, task: null } })
+        .cleanup_state
+    ).toBe('kept');
+
+    // 7 days after the Task ended the hold expires.
+    expect(
+      decideCleanup({ ...base, now: at(7 * 24), observed: { branch: withPr, task: CLEAN_TASK } })
+    ).toMatchObject({ action: 'archive' });
+  });
+
+  it('never archives under an active session, and treats gone or archived as cleaned', () => {
+    const busy = {
+      ...IDLE_BRANCH,
+      sessions: [{ session_id: REMOTE_SESSION_ID, status: 'running', last_updated: null }],
+    };
+    expect(
+      decideCleanup({ ...base, now: at(30 * 24), observed: { branch: busy, task: CLEAN_TASK } })
+    ).toMatchObject({ action: 'wait', cleanup_state: 'kept' });
+    expect(
+      decideCleanup({
+        ...base,
+        now: at(24),
+        observed: { branch: { ...IDLE_BRANCH, missing: true }, task: null },
+      })
+    ).toMatchObject({ action: 'cleaned', cleanup_state: 'cleaned' });
+    expect(
+      decideCleanup({
+        ...base,
+        now: at(24),
+        observed: { branch: { ...IDLE_BRANCH, archived: true }, task: null },
+      })
+    ).toMatchObject({ action: 'cleaned', cleanup_reason: 'already archived on the peer' });
+  });
+
+  it('retries errors with growing back-off', () => {
+    const first = decideCleanup({
+      ...base,
+      now: at(24),
+      observed: { error: new FederationPeerError('unreachable', 'down') },
+    });
+    expect(first).toMatchObject({ action: 'wait', cleanup_state: 'pending', cleanup_attempts: 1 });
+    expect(first.next_poll_at!.getTime() - at(24).getTime()).toBe(FEDERATION_CLEANUP_RETRY_BASE_MS);
+    const third = decideArchiveResult({
+      ...base,
+      attempts: 2,
+      now: at(25),
+      archiveReason: null,
+      error: new FederationPeerError('remote_error', 'environment is running'),
+    });
+    expect(third.cleanup_attempts).toBe(3);
+    expect(third.next_poll_at!.getTime() - at(25).getTime()).toBe(
+      4 * FEDERATION_CLEANUP_RETRY_BASE_MS
+    );
+    expect(third.cleanup_reason).toContain('environment is running');
+  });
+});
+
+describe('FederationLinkPoller remote branch cleanup', () => {
+  const T = new Date('2026-12-30T12:01:00Z');
+  const hours = (n: number) => new Date(T.getTime() + n * 60 * 60_000);
+
+  async function terminalLink(raw: Database, client: FakeClient) {
+    const f = await fixture(raw, client);
+    const peer = await f.addPeer();
+    const link = await f.run(() =>
+      f.service.dispatch(
+        { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'go' },
+        f.params
+      )
+    );
+    let now = T;
+    const poller = new FederationLinkPoller(f.db, {
+      tenantId: TENANT,
+      now: () => now,
+      clientFactory: () => client as unknown as FederationPeerClient,
+    });
+    expect(await poller.checkOnce()).toBe(1);
+    const read = () =>
+      f.scoped((unit) => new FederationSessionLinkRepository(unit).findById(link.link_id));
+    return {
+      f,
+      poller,
+      read,
+      at: (date: Date) => {
+        now = date;
+      },
+    };
+  }
+
+  dbTest('marks the remote branch for the peer sweep at dispatch', async ({ db: raw }) => {
+    const client = fakeClient({ getTaskStatus: vi.fn(async () => 'completed' as const) });
+    await terminalLink(raw, client);
+    expect(client.markDispatchedBranch).toHaveBeenCalledWith('remote-branch', {
+      received_at: '2026-12-30T12:00:00.000Z',
+    });
+  });
+
+  dbTest('archives once at 24h and is idempotent afterwards', async ({ db: raw }) => {
+    const client = fakeClient({ getTaskStatus: vi.fn(async () => 'completed' as const) });
+    const c = await terminalLink(raw, client);
+    c.at(hours(23));
+    expect(await c.poller.checkOnce()).toBe(0);
+    expect(client.getBranch).not.toHaveBeenCalled();
+
+    c.at(hours(24));
+    expect(await c.poller.checkOnce()).toBe(1);
+    expect(client.archiveBranch).toHaveBeenCalledTimes(1);
+    expect(client.archiveBranch).toHaveBeenCalledWith('remote-branch');
+    expect(await c.read()).toMatchObject({
+      cleanup_state: 'cleaned',
+      cleaned_at: hours(24).toISOString(),
+      next_poll_at: null,
+    });
+
+    c.at(hours(24 * 30));
+    expect(await c.poller.checkOnce()).toBe(0);
+    expect(client.archiveBranch).toHaveBeenCalledTimes(1);
+  });
+
+  dbTest('keeps a branch with a pull request, then archives after 7 days', async ({ db: raw }) => {
+    const client = fakeClient({
+      getTaskStatus: vi.fn(async () => 'completed' as const),
+      getBranch: vi.fn(async () => ({
+        ...IDLE_BRANCH,
+        pull_request_url: 'https://github.com/org/repo/pull/7',
+      })),
+    });
+    const c = await terminalLink(raw, client);
+    c.at(hours(24));
+    await c.poller.checkOnce();
+    expect(client.archiveBranch).not.toHaveBeenCalled();
+    const kept = await c.read();
+    expect(kept).toMatchObject({ cleanup_state: 'kept' });
+    expect(kept?.cleanup_reason).toContain('pull request');
+
+    c.at(hours(7 * 24));
+    await c.poller.checkOnce();
+    expect(client.archiveBranch).toHaveBeenCalledTimes(1);
+    expect(await c.read()).toMatchObject({ cleanup_state: 'cleaned' });
+  });
+
+  dbTest('retries a failed archive on a later poll', async ({ db: raw }) => {
+    const archiveBranch = vi
+      .fn<FakeClient['archiveBranch']>()
+      .mockRejectedValueOnce(new FederationPeerError('remote_error', 'environment is running'))
+      .mockResolvedValue(undefined);
+    const client = fakeClient({
+      getTaskStatus: vi.fn(async () => 'completed' as const),
+      archiveBranch,
+    });
+    const c = await terminalLink(raw, client);
+    c.at(hours(24));
+    await c.poller.checkOnce();
+    const failed = await c.read();
+    expect(failed).toMatchObject({ cleanup_state: 'pending', cleanup_attempts: 1 });
+    expect(failed?.cleanup_reason).toContain('environment is running');
+    expect(failed?.next_poll_at).toBe(
+      new Date(hours(24).getTime() + FEDERATION_CLEANUP_RETRY_BASE_MS).toISOString()
+    );
+
+    // Not due again until the back-off elapses.
+    c.at(new Date(hours(24).getTime() + 60_000));
+    expect(await c.poller.checkOnce()).toBe(0);
+    c.at(hours(25));
+    await c.poller.checkOnce();
+    expect(archiveBranch).toHaveBeenCalledTimes(2);
+    expect(await c.read()).toMatchObject({ cleanup_state: 'cleaned', cleanup_attempts: 0 });
+  });
+
+  dbTest(
+    'marks an already-archived remote branch cleaned without archiving',
+    async ({ db: raw }) => {
+      const client = fakeClient({
+        getTaskStatus: vi.fn(async () => 'completed' as const),
+        getBranch: vi.fn(async () => ({ ...IDLE_BRANCH, archived: true })),
+      });
+      const c = await terminalLink(raw, client);
+      c.at(hours(24));
+      await c.poller.checkOnce();
+      expect(client.archiveBranch).not.toHaveBeenCalled();
+      expect(await c.read()).toMatchObject({
+        cleanup_state: 'cleaned',
+        cleanup_reason: 'already archived on the peer',
+      });
+    }
+  );
 });
