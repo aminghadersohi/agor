@@ -307,6 +307,11 @@ export class FederationService {
         branchName: request.remote_branch_name ?? branch.name,
         sourceBranch: request.source_branch ?? branch.ref,
       });
+      // Best effort: lets the peer's idle sweep archive this branch even if this
+      // origin never comes back to clean it up. Older peers may refuse the update.
+      await client
+        .markDispatchedBranch(remoteBranch.branch_id, { received_at: this.now().toISOString() })
+        .catch(() => console.warn('[federation] dispatch_marker_failed'));
       const remoteSession = await client.createSession({
         branchId: remoteBranch.branch_id,
         prompt: request.prompt,

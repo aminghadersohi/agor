@@ -201,6 +201,7 @@ describe('retired fork-main front desk / profile image order', () => {
     '9036_session_reminder_wake_conditions',
     '0119_kb_namespace_others_can_tighten',
     '9037_federation',
+    '9038_federation_link_cleanup',
   ];
   const dropUpstreamTail = async (db: ReturnType<typeof createDatabase>) => {
     await executeRaw(db, sql`ALTER TABLE user_api_keys DROP COLUMN source`);

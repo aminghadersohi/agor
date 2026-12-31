@@ -136,6 +136,19 @@ export function createMigrationImpactRegistry(
 
 const MIGRATION_IMPACT_REGISTRY = createMigrationImpactRegistry([
   [
+    '9038_federation_link_cleanup',
+    {
+      requiresOfflineCutover: false,
+      impact: defineMigrationImpact({
+        classification: 'schema',
+        userAction: 'none',
+        rollbackCompatibility: 'compatible',
+        summary:
+          'Adds cleanup tracking to LAN federation links so origins archive finished peer branches. Older binaries ignore the columns.',
+      }),
+    },
+  ],
+  [
     '9037_federation',
     {
       requiresOfflineCutover: false,

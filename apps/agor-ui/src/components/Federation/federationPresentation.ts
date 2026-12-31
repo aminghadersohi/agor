@@ -1,4 +1,8 @@
-import type { FederationCapacity, FederationLinkStatus } from '@agor-live/client';
+import type {
+  FederationCapacity,
+  FederationCleanupState,
+  FederationLinkStatus,
+} from '@agor-live/client';
 
 const GiB = 1024 ** 3;
 
@@ -48,4 +52,27 @@ const ACTIVE: ReadonlySet<FederationLinkStatus> = new Set([
 
 export function isActiveLinkStatus(status: FederationLinkStatus): boolean {
   return ACTIVE.has(status);
+}
+
+/** Remote branch cleanup on the peer, as shown in Settings → Federation. */
+export function cleanupStateLabel(state: FederationCleanupState): string {
+  switch (state) {
+    case 'pending':
+      return 'cleanup pending';
+    case 'kept':
+      return 'kept';
+    case 'cleaned':
+      return 'archived';
+  }
+}
+
+export function cleanupStateColor(state: FederationCleanupState): string {
+  switch (state) {
+    case 'cleaned':
+      return 'success';
+    case 'kept':
+      return 'warning';
+    default:
+      return 'default';
+  }
 }

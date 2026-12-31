@@ -37,6 +37,7 @@ import {
   assertValidRawExternalLaunchConfig,
   resolveEffectiveExternalLaunchConfig,
 } from './external-launch';
+import { resolveFederationCleanupSettings } from './federation';
 import { assertValidMultiTenancyConfig, resolveMultiTenancyConfig } from './multitenancy';
 import { AgorPasswordPolicyProfile } from './password-policy';
 import { isPlainConfigRecord } from './plain-record';
@@ -734,6 +735,7 @@ function validateConfig(config: AgorConfig): void {
     'multi_tenancy',
     'uploads',
     'mcp_catalog',
+    'federation',
   ]);
   const unknownTopLevelKeys = Object.keys(config).filter((key) => !knownTopLevelKeys.has(key));
   if (unknownTopLevelKeys.length > 0) {
@@ -920,6 +922,12 @@ function validateConfig(config: AgorConfig): void {
   assertValidSessionMaxLifetimeSeconds(config.daemon?.session_max_lifetime_seconds);
   only(config.ui, 'ui', ['base_url', 'port', 'host']);
   only(config.uploads, 'uploads', ['location', 'max_age_days', 'max_file_size_mb']);
+  only(config.federation, 'federation', [
+    'remote_cleanup_after_hours',
+    'remote_keep_max_days',
+    'received_idle_cleanup_days',
+  ]);
+  resolveFederationCleanupSettings(config.federation);
   only(config.external_launch, 'external_launch', [
     'enabled',
     'exchange_url',
