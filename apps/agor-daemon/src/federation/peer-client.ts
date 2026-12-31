@@ -1,7 +1,9 @@
-import type {
-  FederationCapacity,
-  FederationErrorCode,
-  FederationLinkStatus,
+import {
+  FEDERATION_DISPATCH_CONTEXT_KEY,
+  type FederationCapacity,
+  type FederationDispatchMarker,
+  type FederationErrorCode,
+  type FederationLinkStatus,
 } from '@agor/core/types';
 import {
   MAX_BRANCH_FILESYSTEM_READY_WAIT_TIMEOUT_MS,
@@ -58,6 +60,30 @@ export interface RemoteRepoMatch {
   slug?: string;
   remote_url?: string;
   default_branch?: string;
+}
+
+/** What the origin needs to know about a dispatched branch before archiving it. */
+export interface RemoteBranchSnapshot {
+  /** The peer no longer has this branch (deleted, or never visible to the key). */
+  missing: boolean;
+  archived: boolean;
+  pull_request_url: string | null;
+  sessions: Array<{ session_id: string; status: string; last_updated: string | null }>;
+}
+
+export interface RemoteTaskSnapshot {
+  status: FederationLinkStatus;
+  sha_at_start: string | null;
+  sha_at_end: string | null;
+}
+
+/** Feathers NotFound text as relayed by the peer's MCP tool error. */
+function isRemoteNotFound(error: unknown): boolean {
+  return (
+    error instanceof FederationPeerError &&
+    error.code === 'remote_error' &&
+    /not found|no record found/i.test(error.message)
+  );
 }
 
 const MAX_ERROR_DETAIL = 300;
@@ -519,5 +545,69 @@ export class FederationPeerClient {
   async getTaskStatus(taskId: string): Promise<FederationLinkStatus> {
     const task = await this.callTool<{ status?: unknown }>('agor_tasks_get', { taskId });
     return toLinkStatus(task.status);
+  }
+
+  /** Remote Task status plus its start/end commit, used to detect work on the branch. */
+  async getTask(taskId: string): Promise<RemoteTaskSnapshot> {
+    const task = await this.callTool<{
+      status?: unknown;
+      git_state?: { sha_at_start?: unknown; sha_at_end?: unknown };
+    }>('agor_tasks_get', { taskId });
+    const sha = (value: unknown) => (typeof value === 'string' && value ? value : null);
+    return {
+      status: toLinkStatus(task.status),
+      sha_at_start: sha(task.git_state?.sha_at_start),
+      sha_at_end: sha(task.git_state?.sha_at_end),
+    };
+  }
+
+  /** Branch state for cleanup decisions. A branch the peer no longer has is `missing`. */
+  async getBranch(branchId: string): Promise<RemoteBranchSnapshot> {
+    let branch: {
+      archived?: unknown;
+      pull_request_url?: unknown;
+      sessions?: Array<{ session_id?: unknown; status?: unknown; last_updated?: unknown }>;
+    };
+    try {
+      branch = await this.callTool('agor_branches_get', { branchId });
+    } catch (error) {
+      if (isRemoteNotFound(error)) {
+        return { missing: true, archived: false, pull_request_url: null, sessions: [] };
+      }
+      throw error;
+    }
+    return {
+      missing: false,
+      archived: branch.archived === true,
+      pull_request_url:
+        typeof branch.pull_request_url === 'string' && branch.pull_request_url
+          ? branch.pull_request_url
+          : null,
+      sessions: (Array.isArray(branch.sessions) ? branch.sessions : [])
+        .filter((item) => item && typeof item.session_id === 'string')
+        .map((item) => ({
+          session_id: item.session_id as string,
+          status: typeof item.status === 'string' ? item.status : 'unknown',
+          last_updated: typeof item.last_updated === 'string' ? item.last_updated : null,
+        })),
+    };
+  }
+
+  /**
+   * Archives the branch on the peer with its default filesystem action: the
+   * peer cleans the worktree (its repository cleanup command) when its policy
+   * and the key owner's access allow, and preserves the files otherwise. Never
+   * a permanent delete.
+   */
+  async archiveBranch(branchId: string): Promise<void> {
+    await this.callTool('agor_branches_archive', { branchId }, this.sessionTimeoutMs);
+  }
+
+  /** Marks a branch created for a dispatch so the peer's own idle sweep can archive it. */
+  async markDispatchedBranch(branchId: string, marker: FederationDispatchMarker): Promise<void> {
+    await this.callTool('agor_branches_update', {
+      branchId,
+      customContext: { [FEDERATION_DISPATCH_CONTEXT_KEY]: marker },
+    });
   }
 }

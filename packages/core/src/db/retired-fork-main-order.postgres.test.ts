@@ -35,6 +35,7 @@ const UPSTREAM_TAIL = [
   '9036_session_reminder_wake_conditions',
   '0120_kb_namespace_others_can_tighten',
   '9037_federation',
+  '9038_federation_link_cleanup',
 ];
 
 // Fork main journalled front desk at 1790129000214 and profile images at

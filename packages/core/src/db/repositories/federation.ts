@@ -1,6 +1,7 @@
 import type {
   BoardID,
   BranchID,
+  FederationCleanupState,
   FederationLinkStatus,
   FederationPeer,
   FederationPeerID,
@@ -9,12 +10,26 @@ import type {
   FederationSessionLinkID,
   UserID,
 } from '@agor/core/types';
-import { and, asc, desc, eq, gt, inArray, isNotNull, lte, sql } from 'drizzle-orm';
+import { FEDERATION_DISPATCH_CONTEXT_KEY } from '@agor/core/types';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, sql } from 'drizzle-orm';
 import { generateId } from '../../lib/ids';
 import type { Database } from '../client';
-import { deleteFrom, insert, isPostgresDatabase, select, update } from '../database-wrapper';
+import {
+  deleteFrom,
+  insert,
+  isPostgresDatabase,
+  jsonExtract,
+  select,
+  update,
+} from '../database-wrapper';
 import { decryptApiKey, encryptApiKey } from '../encryption';
-import { federationSessionLinks as links, federationPeers as peers, tasks } from '../schema';
+import {
+  branches,
+  federationSessionLinks as links,
+  federationPeers as peers,
+  sessions,
+  tasks,
+} from '../schema';
 import { attachHiddenTenant, currentTenantInsert } from './base';
 
 type PeerRow = typeof peers.$inferSelect;
@@ -62,6 +77,11 @@ function toLink(row: LinkRow): FederationSessionLink {
       updated_at: row.updated_at.toISOString(),
       last_polled_at: iso(row.last_polled_at),
       next_poll_at: iso(row.next_poll_at),
+      terminal_at: iso(row.terminal_at),
+      cleanup_state: (row.cleanup_state as FederationCleanupState | null) ?? null,
+      cleanup_reason: row.cleanup_reason ?? null,
+      cleanup_attempts: Number(row.cleanup_attempts ?? 0),
+      cleaned_at: iso(row.cleaned_at),
     },
     row
   );
@@ -271,7 +291,13 @@ export class FederationSessionLinkRepository {
 
   async recordPoll(
     linkId: string,
-    outcome: { status: FederationLinkStatus; last_error: string | null; next_poll_at: Date | null },
+    outcome: {
+      status: FederationLinkStatus;
+      last_error: string | null;
+      next_poll_at: Date | null;
+      /** Set once, on the first poll that observes a terminal remote state. */
+      terminal_at?: Date;
+    },
     now = new Date()
   ): Promise<void> {
     await update(this.db, links)
@@ -280,6 +306,36 @@ export class FederationSessionLinkRepository {
         last_error: outcome.last_error,
         next_poll_at: outcome.next_poll_at,
         last_polled_at: now,
+        updated_at: now,
+        ...(outcome.terminal_at
+          ? { terminal_at: outcome.terminal_at, cleanup_state: 'pending' }
+          : {}),
+      })
+      .where(eq(links.link_id, linkId))
+      .run();
+  }
+
+  /** Records one remote-branch cleanup decision for a terminal link. */
+  async recordCleanup(
+    linkId: string,
+    outcome: {
+      cleanup_state: FederationCleanupState;
+      cleanup_reason: string | null;
+      next_poll_at: Date | null;
+      cleanup_attempts?: number;
+      cleaned_at?: Date;
+    },
+    now = new Date()
+  ): Promise<void> {
+    await update(this.db, links)
+      .set({
+        cleanup_state: outcome.cleanup_state,
+        cleanup_reason: outcome.cleanup_reason,
+        next_poll_at: outcome.next_poll_at,
+        ...(outcome.cleanup_attempts !== undefined
+          ? { cleanup_attempts: outcome.cleanup_attempts }
+          : {}),
+        ...(outcome.cleaned_at ? { cleaned_at: outcome.cleaned_at } : {}),
         updated_at: now,
       })
       .where(eq(links.link_id, linkId))
@@ -302,4 +358,74 @@ export async function countActiveTasks(db: Database): Promise<number> {
     .where(inArray(tasks.status, [...FEDERATION_ACTIVE_TASK_STATUSES]))
     .one();
   return Number(row?.count ?? 0);
+}
+
+/** Session states that mean someone (or an agent) is still working on the branch. */
+const FEDERATION_BUSY_SESSION_STATUSES: ReadonlySet<string> = new Set([
+  'running',
+  'stopping',
+  'awaiting_permission',
+  'awaiting_input',
+]);
+
+export interface ReceivedDispatchBranchRef {
+  branch_id: BranchID;
+  created_by: UserID;
+  updated_at: Date;
+}
+
+/**
+ * Peer side: live (unarchived, not being deleted) branches this daemon created
+ * for an incoming federation dispatch, identified by the custom_context marker.
+ * Current tenant scope only; bounded page ordered by id.
+ */
+export async function findReceivedDispatchBranchRefs(
+  db: Database,
+  options: { afterBranchId?: string; limit?: number } = {}
+): Promise<ReceivedDispatchBranchRef[]> {
+  const marker = jsonExtract(
+    db,
+    branches.data,
+    `custom_context.${FEDERATION_DISPATCH_CONTEXT_KEY}.received_at`
+  );
+  const rows = await select(db, {
+    branch_id: branches.branch_id,
+    created_by: branches.created_by,
+    updated_at: branches.updated_at,
+  })
+    .from(branches)
+    .where(
+      and(
+        eq(branches.archived, false),
+        isNull(branches.deletion_status),
+        sql`${marker} IS NOT NULL`,
+        options.afterBranchId ? gt(branches.branch_id, options.afterBranchId) : undefined
+      )
+    )
+    .orderBy(asc(branches.branch_id))
+    .limit(Math.max(1, Math.min(100, options.limit ?? 50)))
+    .all();
+  return rows.map((row: { branch_id: string; created_by: string; updated_at: Date | null }) => ({
+    branch_id: row.branch_id as BranchID,
+    created_by: row.created_by as UserID,
+    updated_at: row.updated_at ?? new Date(0),
+  }));
+}
+
+/** Whether any unarchived Session on the branch is busy, and its latest Session activity. */
+export async function summarizeBranchSessionActivity(
+  db: Database,
+  branchId: string
+): Promise<{ busy: boolean; last_activity_at: Date | null }> {
+  const rows = await select(db, { status: sessions.status, updated_at: sessions.updated_at })
+    .from(sessions)
+    .where(and(eq(sessions.branch_id, branchId), eq(sessions.archived, false)))
+    .all();
+  let last: Date | null = null;
+  let busy = false;
+  for (const row of rows as Array<{ status: string; updated_at: Date | null }>) {
+    if (FEDERATION_BUSY_SESSION_STATUSES.has(row.status)) busy = true;
+    if (row.updated_at && (!last || row.updated_at > last)) last = row.updated_at;
+  }
+  return { busy, last_activity_at: last };
 }

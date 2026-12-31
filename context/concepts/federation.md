@@ -12,10 +12,12 @@ and no inbound connections: the origin daemon only ever calls out to the peer.
 | Piece            | Where                                                         |
 | ---------------- | ------------------------------------------------------------- |
 | Tables (9037)    | `federation_peers`, `federation_session_links`                |
+| Cleanup (9038)   | `terminal_at`, `cleanup_*`, `cleaned_at` on links             |
 | Repository       | `packages/core/src/db/repositories/federation.ts`             |
 | Peer client      | `apps/agor-daemon/src/federation/peer-client.ts`              |
 | Service + routes | `apps/agor-daemon/src/federation/{service,routes}.ts`         |
 | Status poller    | `apps/agor-daemon/src/federation/link-poller.ts`              |
+| Peer idle sweep  | `apps/agor-daemon/src/federation/received-sweep.ts`           |
 | MCP tools        | `apps/agor-daemon/src/mcp/tools/federation.ts`                |
 | UI               | Settings → Federation; branch-card cloud icon (`Run on peer`) |
 
@@ -27,7 +29,8 @@ The peer is called only through surfaces it already exposes to an `agor_sk_` per
 - `GET /health` (must report `service: agor-daemon`) and `GET /federation/capacity` (Test).
 - `POST /mcp` stateless JSON-RPC `tools/call` (JSON or event-stream reply) for
   `agor_repos_list`, `agor_boards_list`, `agor_branches_create` (`waitForReady: true`),
-  `agor_sessions_create`, and `agor_tasks_get`.
+  `agor_branches_update` (dispatch marker), `agor_sessions_create`, `agor_tasks_get`,
+  `agor_branches_get`, and `agor_branches_archive` (cleanup).
 
 Dispatch: match the local repo on the peer by canonical remote identity (`host/owner/repo`,
 case-insensitive, so ssh and https forms match); if absent, fail with `repo_not_found` (never
@@ -36,9 +39,57 @@ ref (or `source_branch`) on the peer's configured board, or its first board. Sta
 the prompt, then write one local link row. The ref must exist on the shared remote.
 
 Status: the poller (every 30s, polling only) calls `agor_tasks_get` for each due link and mirrors
-the remote Task status. Terminal states (`completed`, `failed`, `stopped`, `timed_out`) stop
-polling; an unreachable or disabled peer sets `unreachable` and backs off to 2 minutes; links stop
-polling after 7 days regardless.
+the remote Task status. Terminal states (`completed`, `failed`, `stopped`, `timed_out`) stop status
+polling, record `terminal_at`, and schedule cleanup; an unreachable or disabled peer sets
+`unreachable` and backs off to 2 minutes; non-terminal links stop polling after 7 days regardless.
+
+## Cleanup of peer branches
+
+The origin owns cleanup; the peer has a safety net. Nothing is ever deleted on the origin, and
+neither side permanently deletes a branch: both archive it.
+
+**Origin.** Cleanup reuses `next_poll_at`, so the 9037 discovery policy covers it unchanged. Once
+`federation.remote_cleanup_after_hours` (default 24) have passed since `terminal_at`, the poller
+reads the branch (`agor_branches_get`) and the dispatched Task's `git_state`, then decides
+(`decideCleanup`, pure):
+
+- Branch gone, or already archived: `cleaned` without a call (idempotent).
+- Any Session on the branch busy (`running`, `stopping`, `awaiting_*`): `kept`, re-checked hourly,
+  with no deadline. The peer's archive would refuse anyway.
+- Held (`kept`, re-checked every 6h): the branch has a `pull_request_url`; the Task ended with
+  commits beyond its start SHA, uncommitted (`-dirty`) changes, or no recorded end SHA; or a Session
+  was active more than 10 minutes after the Task ended. The origin cannot see whether a pull
+  request is merged or closed, or whether commits were pushed, so it treats all of these as possible
+  work and holds until `federation.remote_keep_max_days` (default 7) after `terminal_at`, then
+  archives. This is the conservative choice: it never archives early on missing information, and
+  archiving is reversible on the peer.
+- Otherwise: `agor_branches_archive` with no `filesystemAction`, which on the peer cleans the
+  worktree when its repository cleanup policy and the key owner's access allow, and preserves the
+  files otherwise. On success the link is `cleaned` with `cleaned_at`.
+
+Errors (peer down, environment running, refused) keep the link `pending` with the redacted reason,
+increment `cleanup_attempts`, and retry with back-off from 5 minutes doubling to 6 hours. Retrying
+stops (`kept`, "gave up") 30 days after the keep window ends. Settings → Federation shows the state
+and reason per link.
+
+**Peer.** At dispatch the origin best-effort writes `custom_context.federation_dispatch =
+{ received_at }` on the new branch (older peers may refuse; dispatch still succeeds). From the same
+poll loop, at most hourly, the receiving daemon archives (as the branch's creator, through the
+ordinary authorized archive route) every marked, unarchived branch whose Sessions are all idle and
+whose latest Session or branch activity is older than `federation.received_idle_cleanup_days`
+(default 3). A busy branch is skipped; a branch with a pull request URL waits for the keep window.
+It cleans when the repository policy allows and preserves files otherwise. This covers origins that
+went away. Static single-tenant only, like the poller.
+
+Windows are config values in `~/.agor/config.yaml` (positive numbers; the keep window is never
+shorter than the cleanup window):
+
+```yaml
+federation:
+  remote_cleanup_after_hours: 24
+  remote_keep_max_days: 7
+  received_idle_cleanup_days: 3
+```
 
 ## Invariants
 

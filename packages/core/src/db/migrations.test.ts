@@ -1990,3 +1990,64 @@ describe('session reminder wake-condition migration', () => {
     }
   });
 });
+
+describe('federation link cleanup migration', () => {
+  it('is additive and needs no offline cutover', () => {
+    for (const dialect of ['sqlite', 'postgresql'] as const)
+      expect(
+        pendingOfflineCutoverMigrations(dialect, {
+          applied: ['9037_federation'],
+          pending: ['9038_federation_link_cleanup'],
+        })
+      ).toEqual([]);
+  });
+
+  it('makes existing terminal links due once and leaves live links alone', async () => {
+    const client = createClient({ url: ':memory:' });
+    try {
+      await client.executeMultiple(
+        await readFile(new URL('../../drizzle/sqlite/9037_federation.sql', import.meta.url), 'utf8')
+      );
+      const insert = (id: string, status: string, polledAt: number | null) =>
+        client.execute({
+          sql: `INSERT INTO federation_session_links (link_id,peer_id,remote_repo_id,remote_branch_id,remote_session_id,remote_url,status,created_by,created_at,updated_at,last_polled_at,next_poll_at)
+            VALUES (?,'p','r','b','s','http://peer/s',?,'u',1,5,?,?)`,
+          args: [id, status, polledAt, status === 'running' ? 9 : null],
+        });
+      await insert('done', 'completed', 3);
+      await insert('live', 'running', 3);
+      await client.executeMultiple(
+        await readFile(
+          new URL('../../drizzle/sqlite/9038_federation_link_cleanup.sql', import.meta.url),
+          'utf8'
+        )
+      );
+      expect(
+        (
+          await client.execute(
+            'SELECT link_id,terminal_at,cleanup_state,cleanup_attempts,cleaned_at,next_poll_at FROM federation_session_links ORDER BY link_id'
+          )
+        ).rows
+      ).toEqual([
+        {
+          link_id: 'done',
+          terminal_at: 3,
+          cleanup_state: 'pending',
+          cleanup_attempts: 0,
+          cleaned_at: null,
+          next_poll_at: 3,
+        },
+        {
+          link_id: 'live',
+          terminal_at: null,
+          cleanup_state: null,
+          cleanup_attempts: 0,
+          cleaned_at: null,
+          next_poll_at: 9,
+        },
+      ]);
+    } finally {
+      client.close();
+    }
+  });
+});
