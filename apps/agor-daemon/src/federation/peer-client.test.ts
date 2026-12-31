@@ -34,7 +34,10 @@ function toolResponse(payload: unknown, options: { isError?: boolean; sse?: bool
 }
 
 /** A fake peer: routes MCP tool calls by name and records every request. */
-function fakePeer(tools: Record<string, (args: Record<string, unknown>) => Response>) {
+function fakePeer(
+  tools: Record<string, (args: Record<string, unknown>) => Response>,
+  clientOptions: { branchTimeoutMs?: number; now?: () => number } = {}
+) {
   const calls: Array<{ url: string; init?: RequestInit; tool?: string; args?: unknown }> = [];
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/mcp')) {
@@ -59,6 +62,7 @@ function fakePeer(tools: Record<string, (args: Record<string, unknown>) => Respo
     baseUrl: 'http://peer.local:3030/',
     apiKey: KEY,
     fetch,
+    ...clientOptions,
   });
   return { client, calls, fetch };
 }
@@ -214,6 +218,7 @@ describe('FederationPeerClient', () => {
       branchName: 'feat',
       sourceBranch: 'feat',
       waitForReady: true,
+      waitTimeoutMs: 170_000,
     });
 
     const failed = fakePeer({
@@ -223,6 +228,92 @@ describe('FederationPeerClient', () => {
     await expect(
       failed.client.createBranch({ repoId: 'r', boardId: 'b', branchName: 'x' })
     ).rejects.toMatchObject({ code: 'branch_failed' });
+  });
+
+  it('keeps polling wait_for_ready after a peer-side timeout until the branch is ready', async () => {
+    let clock = 0;
+    const waits: number[] = [];
+    const { client, calls } = fakePeer(
+      {
+        agor_branches_create: () => {
+          clock += 45_000;
+          return toolResponse({ branch_id: 'b1', _readiness: { outcome: 'timeout' } });
+        },
+        agor_branches_wait_for_ready: (args) => {
+          waits.push(args.waitTimeoutMs as number);
+          clock += 20_000;
+          return toolResponse({
+            branch: { branch_id: 'b1' },
+            _readiness: { outcome: waits.length < 2 ? 'timeout' : 'ready' },
+          });
+        },
+      },
+      { branchTimeoutMs: 180_000, now: () => clock }
+    );
+    expect(await client.createBranch({ repoId: 'r', boardId: 'b', branchName: 'big' })).toEqual({
+      branch_id: 'b1',
+    });
+    const pollCalls = calls.filter((call) => call.tool === 'agor_branches_wait_for_ready');
+    expect(pollCalls).toHaveLength(2);
+    expect(pollCalls[0].args).toEqual({ branchId: 'b1', waitTimeoutMs: 125_000 });
+    // Each poll only asks for what is left of the overall budget.
+    expect(waits).toEqual([125_000, 105_000]);
+  });
+
+  it('fails with timeout once the branch budget is spent', async () => {
+    let clock = 0;
+    const { client, calls } = fakePeer(
+      {
+        agor_branches_create: () => {
+          clock += 40_000;
+          return toolResponse({ branch_id: 'b1', _readiness: { outcome: 'timeout' } });
+        },
+        agor_branches_wait_for_ready: (args) => {
+          clock += args.waitTimeoutMs as number;
+          return toolResponse({ branch: { branch_id: 'b1' }, _readiness: { outcome: 'timeout' } });
+        },
+      },
+      { branchTimeoutMs: 60_000, now: () => clock }
+    );
+    await expect(
+      client.createBranch({ repoId: 'r', boardId: 'b', branchName: 'big' })
+    ).rejects.toMatchObject({
+      code: 'branch_failed',
+      message: 'Peer branch b1 is not ready (timeout)',
+    });
+    const pollCalls = calls.filter((call) => call.tool === 'agor_branches_wait_for_ready');
+    expect(pollCalls.map((call) => call.args)).toEqual([{ branchId: 'b1', waitTimeoutMs: 10_000 }]);
+  });
+
+  it('fails fast without polling when the peer reports a failed branch', async () => {
+    const created = fakePeer({
+      agor_branches_create: () =>
+        toolResponse({ branch_id: 'b2', _readiness: { outcome: 'failed' } }),
+    });
+    await expect(
+      created.client.createBranch({ repoId: 'r', boardId: 'b', branchName: 'x' })
+    ).rejects.toMatchObject({ code: 'branch_failed' });
+    expect(created.calls.some((call) => call.tool === 'agor_branches_wait_for_ready')).toBe(false);
+
+    // A failure surfaced by a follow-up poll (tool error) also stops immediately.
+    const polled = fakePeer({
+      agor_branches_create: () =>
+        toolResponse({ branch_id: 'b3', _readiness: { outcome: 'timeout' } }),
+      agor_branches_wait_for_ready: () =>
+        toolResponse(
+          {
+            branch: { branch_id: 'b3' },
+            _readiness: { outcome: 'failed', message: 'clone failed' },
+          },
+          { isError: true }
+        ),
+    });
+    await expect(
+      polled.client.createBranch({ repoId: 'r', boardId: 'b', branchName: 'x' })
+    ).rejects.toMatchObject({ code: 'branch_failed' });
+    expect(
+      polled.calls.filter((call) => call.tool === 'agor_branches_wait_for_ready')
+    ).toHaveLength(1);
   });
 
   it('starts a session with the prompt and returns the session and task ids', async () => {
