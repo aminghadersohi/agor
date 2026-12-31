@@ -1,0 +1,445 @@
+import { assertNoEgress } from '../../../../packages/core/src/test/no-egress';
+
+assertNoEgress();
+
+import {
+  BranchRepository,
+  createTenantScopedDatabaseProxy,
+  FederationPeerRepository,
+  FederationSessionLinkRepository,
+  federationPeers,
+  generateId,
+  RepoRepository,
+  runWithTenantContext,
+  runWithTenantDatabaseScope,
+  SessionRepository,
+  select,
+  TaskRepository,
+  UsersRepository,
+} from '@agor/core/db';
+import type { AuthenticatedParams, Branch, Repo, UserID } from '@agor/core/types';
+import { describe, expect, vi } from 'vitest';
+import type { Database } from '../../../../packages/core/src/db/client';
+import { dbTest } from '../../../../packages/core/src/db/test-helpers';
+import {
+  decidePollOutcome,
+  FEDERATION_POLL_GIVE_UP_MS,
+  FEDERATION_POLL_INTERVAL_MS,
+  FederationLinkPoller,
+} from './link-poller';
+import { type FederationPeerClient, FederationPeerError } from './peer-client';
+import { FederationService, parseDispatchRequest, parsePeerInput } from './service';
+
+const TENANT = 'default';
+const KEY = 'agor_sk_federation_test_key_0123456789';
+const REMOTE_SESSION_ID = '01a2c564-9849-7607-9813-5753ac2de78c';
+
+type FakeClient = Pick<
+  FederationPeerClient,
+  | 'health'
+  | 'capacity'
+  | 'findRepoByRemoteUrl'
+  | 'resolveBoardId'
+  | 'createBranch'
+  | 'createSession'
+  | 'getTaskStatus'
+>;
+
+function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
+  return {
+    health: vi.fn(async () => ({ status: 'ok' })),
+    capacity: vi.fn(async () => ({
+      hostname: 'peer',
+      platform: 'darwin',
+      cpu_count: 8,
+      loadavg: [0.5, 0.5, 0.5] as [number, number, number],
+      load_per_cpu: 0.06,
+      total_mem_bytes: 1,
+      free_mem_bytes: 1,
+      running_tasks: 0,
+      power: { held: false, state: 'normal', reason: 'none' },
+      observed_at: new Date(0).toISOString(),
+    })),
+    findRepoByRemoteUrl: vi.fn(async () => ({ repo_id: 'remote-repo' })),
+    resolveBoardId: vi.fn(async (preferred) => preferred ?? 'remote-board'),
+    createBranch: vi.fn(async () => ({ branch_id: 'remote-branch' })),
+    createSession: vi.fn(async () => ({ session_id: REMOTE_SESSION_ID, task_id: 'remote-task' })),
+    getTaskStatus: vi.fn(async () => 'running' as const),
+    ...overrides,
+  };
+}
+
+async function fixture(
+  raw: Database,
+  client: FakeClient = fakeClient(),
+  options: { outboundAllowed?: boolean } = {}
+) {
+  const db = createTenantScopedDatabaseProxy(raw);
+  const scoped = <T>(fn: (unit: Database) => Promise<T>) =>
+    runWithTenantDatabaseScope(db, TENANT, fn);
+  const seed = await scoped(async (unit) => {
+    const user = await new UsersRepository(unit).create({
+      email: `${generateId()}@example.invalid`,
+      name: 'Admin',
+      role: 'admin',
+    });
+    const repo = await new RepoRepository(unit).create({
+      repo_id: generateId(),
+      slug: `fed-${generateId()}`,
+      name: 'Repo',
+      repo_type: 'remote',
+      remote_url: 'git@github.com:org/repo.git',
+      local_path: '/tmp/unused',
+      default_branch: 'main',
+    });
+    const branch = await new BranchRepository(unit).create({
+      branch_id: generateId(),
+      repo_id: repo.repo_id,
+      created_by: user.user_id,
+      name: 'feature-x',
+      ref: 'feature-x',
+      branch_unique_id: Math.floor(Math.random() * 1_000_000),
+      path: '/tmp/unused',
+    });
+    return { user, repo, branch };
+  });
+  const clientFactory = vi.fn(() => client as unknown as FederationPeerClient);
+  const service = new FederationService({
+    db,
+    clientFactory,
+    powerAdmission: () => ({
+      held: false,
+      state: 'normal' as never,
+      reason: 'none' as never,
+      transitioned_at: new Date(0).toISOString(),
+    }),
+    local: {
+      getBranch: async (id) => {
+        if (id !== seed.branch.branch_id) throw new Error('not found');
+        return seed.branch as unknown as Branch;
+      },
+      getRepo: async () => seed.repo as unknown as Repo,
+    },
+    now: () => new Date('2026-12-30T12:00:00Z'),
+    ...options,
+  });
+  const params = {
+    user: { user_id: seed.user.user_id as UserID, role: 'admin' },
+    authenticated: true,
+  } as unknown as AuthenticatedParams;
+  const run = <T>(fn: () => Promise<T>) => runWithTenantContext(TENANT, fn);
+  const addPeer = (overrides: Record<string, unknown> = {}) =>
+    run(() =>
+      service.createPeer(
+        { name: 'macbook', base_url: 'http://macbook.local:3030/', api_key: KEY, ...overrides },
+        params
+      )
+    );
+  return { db, scoped, seed, service, params, run, addPeer, client, clientFactory };
+}
+
+describe('peer input validation', () => {
+  it('requires name, base_url and an agor_sk_ key on create', () => {
+    expect(() => parsePeerInput({ name: 'a', base_url: 'http://h' }, 'create')).toThrow(/api_key/);
+    expect(() => parsePeerInput({ name: 'a', api_key: KEY }, 'create')).toThrow(/base_url/);
+    expect(() =>
+      parsePeerInput({ name: 'a', base_url: 'http://h', api_key: 'sk-other' }, 'create')
+    ).toThrow(/agor_sk_/);
+    expect(() =>
+      parsePeerInput({ name: 'a', base_url: 'http://h', api_key: KEY, extra: 1 }, 'create')
+    ).toThrow(/Unknown/);
+  });
+
+  it('allows partial patches and clears optional URLs', () => {
+    expect(parsePeerInput({ enabled: false, ui_url: '' }, 'patch')).toEqual({
+      enabled: false,
+      ui_url: null,
+    });
+  });
+
+  it('bounds dispatch input', () => {
+    expect(() => parseDispatchRequest({ peer_id: 'p', branch_id: 'b' })).toThrow(/prompt/);
+    expect(() =>
+      parseDispatchRequest({ peer_id: 'p', branch_id: 'b', prompt: 'x'.repeat(70 * 1024) })
+    ).toThrow(/too large/);
+  });
+});
+
+describe('FederationService', () => {
+  dbTest('stores the API key sealed and never returns it', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    const peer = await f.addPeer();
+    expect(peer).toMatchObject({
+      name: 'macbook',
+      base_url: 'http://macbook.local:3030',
+      enabled: true,
+      api_key_hint: '6789',
+    });
+    expect(JSON.stringify(peer)).not.toContain(KEY);
+    const listed = await f.run(() => f.service.listPeers());
+    expect(JSON.stringify(listed)).not.toContain(KEY);
+
+    const row = await f.scoped((unit) => select(unit).from(federationPeers).one());
+    expect(row?.api_key_encrypted).toBeTruthy();
+    expect(row?.api_key_encrypted).not.toContain(KEY);
+    expect(
+      await f.scoped((unit) => new FederationPeerRepository(unit).getApiKey(peer.peer_id))
+    ).toBe(KEY);
+  });
+
+  dbTest('refuses outbound federation on multi-tenant deployments', async ({ db: raw }) => {
+    const client = fakeClient();
+    const f = await fixture(raw, client, { outboundAllowed: false });
+    await expect(f.addPeer()).rejects.toThrow(/single-tenant/);
+    // A row that predates the switch still cannot be probed or dispatched to.
+    const peer = await f.scoped((unit) =>
+      new FederationPeerRepository(unit).create({
+        name: 'legacy',
+        base_url: 'http://legacy.local:3030',
+        api_key: KEY,
+        created_by: f.seed.user.user_id as UserID,
+      })
+    );
+    await expect(f.run(() => f.service.testPeer(peer.peer_id))).rejects.toThrow(/single-tenant/);
+    await expect(
+      f.run(() =>
+        f.service.dispatch(
+          { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'hi' },
+          f.params
+        )
+      )
+    ).rejects.toThrow(/single-tenant/);
+    expect(f.clientFactory).not.toHaveBeenCalled();
+    // Reads stay available so an operator can still see and remove old rows.
+    expect(await f.run(() => f.service.listPeers())).toHaveLength(1);
+  });
+
+  dbTest('rejects duplicate peer names', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    await f.addPeer();
+    await expect(f.addPeer({ base_url: 'http://other:3030' })).rejects.toThrow(/already exists/);
+  });
+
+  dbTest('test records ok status with capacity, and typed failures', async ({ db: raw }) => {
+    const client = fakeClient();
+    const f = await fixture(raw, client);
+    const peer = await f.addPeer();
+    const ok = await f.run(() => f.service.testPeer(peer.peer_id));
+    expect(ok).toMatchObject({ ok: true, capacity: { cpu_count: 8 } });
+    expect(f.clientFactory).toHaveBeenCalledWith({
+      baseUrl: 'http://macbook.local:3030',
+      apiKey: KEY,
+    });
+    const stored = await f.run(() => f.service.getPeer(peer.peer_id));
+    expect(stored.last_seen_at).toBe('2026-12-30T12:00:00.000Z');
+
+    vi.mocked(client.health).mockRejectedValueOnce(
+      new FederationPeerError('unauthorized', 'Peer rejected the API key')
+    );
+    const failed = await f.run(() => f.service.testPeer(peer.peer_id));
+    expect(failed).toMatchObject({ ok: false, error_code: 'unauthorized' });
+    expect((await f.run(() => f.service.getPeer(peer.peer_id))).last_status).toMatchObject({
+      ok: false,
+    });
+  });
+
+  dbTest('refuses to use a disabled peer', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    const peer = await f.addPeer({ enabled: false });
+    await expect(f.run(() => f.service.testPeer(peer.peer_id))).rejects.toThrow(/disabled/);
+  });
+
+  dbTest(
+    'dispatch matches the repo, creates branch + session, and records a link',
+    async ({ db: raw }) => {
+      const client = fakeClient();
+      const f = await fixture(raw, client);
+      const peer = await f.addPeer({
+        ui_url: 'http://macbook.local:5173',
+        remote_board_id: 'bd-1',
+      });
+      const link = await f.run(() =>
+        f.service.dispatch(
+          { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'run the suite' },
+          f.params
+        )
+      );
+      expect(client.findRepoByRemoteUrl).toHaveBeenCalledWith('git@github.com:org/repo.git');
+      expect(client.resolveBoardId).toHaveBeenCalledWith('bd-1');
+      expect(client.createBranch).toHaveBeenCalledWith({
+        repoId: 'remote-repo',
+        boardId: 'bd-1',
+        branchName: 'feature-x',
+        sourceBranch: 'feature-x',
+      });
+      expect(client.createSession).toHaveBeenCalledWith(
+        expect.objectContaining({ branchId: 'remote-branch', prompt: 'run the suite' })
+      );
+      expect(link).toMatchObject({
+        peer_id: peer.peer_id,
+        local_branch_id: f.seed.branch.branch_id,
+        remote_session_id: REMOTE_SESSION_ID,
+        remote_task_id: 'remote-task',
+        status: 'dispatched',
+      });
+      expect(link.remote_url.startsWith('http://macbook.local:5173/')).toBe(true);
+      expect(link.remote_url).toContain(REMOTE_SESSION_ID.slice(0, 8));
+      expect(
+        await f.run(() => f.service.listLinks({ local_branch_id: f.seed.branch.branch_id }))
+      ).toHaveLength(1);
+    }
+  );
+
+  dbTest(
+    'dispatch fails clearly when the peer lacks the repo and writes no link',
+    async ({ db: raw }) => {
+      const client = fakeClient({ findRepoByRemoteUrl: vi.fn(async () => null) });
+      const f = await fixture(raw, client);
+      const peer = await f.addPeer();
+      const error = await f
+        .run(() =>
+          f.service.dispatch(
+            { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'go' },
+            f.params
+          )
+        )
+        .catch((e: unknown) => e as { message: string; data?: { code?: string } });
+      expect(error.message).toMatch(/no repository/);
+      expect(error.data?.code).toBe('repo_not_found');
+      expect(client.createBranch).not.toHaveBeenCalled();
+      expect(await f.run(() => f.service.listLinks())).toHaveLength(0);
+    }
+  );
+
+  dbTest('removing a peer removes its links', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    const peer = await f.addPeer();
+    await f.run(() =>
+      f.service.dispatch(
+        { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'go' },
+        f.params
+      )
+    );
+    await f.run(() => f.service.removePeer(peer.peer_id));
+    expect(await f.run(() => f.service.listPeers())).toHaveLength(0);
+    expect(await f.run(() => f.service.listLinks())).toHaveLength(0);
+  });
+
+  dbTest('capacity reports host load, power hold and active tasks', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    await f.scoped(async (unit) => {
+      const session = await new SessionRepository(unit).create({
+        branch_id: f.seed.branch.branch_id,
+        created_by: f.seed.user.user_id,
+        agentic_tool: 'claude-code',
+      } as never);
+      await new TaskRepository(unit).create({
+        session_id: session.session_id,
+        created_by: f.seed.user.user_id,
+        status: 'running',
+        full_prompt: 'x',
+      } as never);
+    });
+    const capacity = await f.run(() => f.service.localCapacity());
+    expect(capacity.running_tasks).toBe(1);
+    expect(capacity.cpu_count).toBeGreaterThan(0);
+    expect(capacity.power).toEqual({ held: false, state: 'normal', reason: 'none' });
+  });
+});
+
+describe('decidePollOutcome', () => {
+  const now = new Date('2026-12-30T12:00:00Z');
+  const createdAt = new Date('2026-12-30T11:00:00Z');
+
+  it('keeps polling live tasks and stops at terminal states', () => {
+    expect(
+      decidePollOutcome({ now, createdAt, previous: 'dispatched', observed: 'running' })
+    ).toEqual({
+      status: 'running',
+      last_error: null,
+      next_poll_at: new Date(now.getTime() + FEDERATION_POLL_INTERVAL_MS),
+    });
+    expect(
+      decidePollOutcome({ now, createdAt, previous: 'running', observed: 'completed' }).next_poll_at
+    ).toBeNull();
+  });
+
+  it('backs off when unreachable and keeps the last state on other errors', () => {
+    const down = decidePollOutcome({
+      now,
+      createdAt,
+      previous: 'running',
+      observed: { error: new FederationPeerError('unreachable', 'down') },
+    });
+    expect(down.status).toBe('unreachable');
+    expect(down.next_poll_at!.getTime()).toBeGreaterThan(
+      now.getTime() + FEDERATION_POLL_INTERVAL_MS
+    );
+    const odd = decidePollOutcome({
+      now,
+      createdAt,
+      previous: 'running',
+      observed: { error: new FederationPeerError('remote_error', 'nope') },
+    });
+    expect(odd.status).toBe('running');
+    expect(odd.last_error).toContain('remote_error');
+  });
+
+  it('gives up after the polling window', () => {
+    const old = new Date(now.getTime() - FEDERATION_POLL_GIVE_UP_MS - 1);
+    expect(
+      decidePollOutcome({ now, createdAt: old, previous: 'running', observed: 'running' })
+        .next_poll_at
+    ).toBeNull();
+  });
+});
+
+describe('FederationLinkPoller', () => {
+  dbTest('mirrors the remote task status into due links', async ({ db: raw }) => {
+    const client = fakeClient({ getTaskStatus: vi.fn(async () => 'completed' as const) });
+    const f = await fixture(raw, client);
+    const peer = await f.addPeer();
+    const link = await f.run(() =>
+      f.service.dispatch(
+        { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'go' },
+        f.params
+      )
+    );
+    const poller = new FederationLinkPoller(f.db, {
+      tenantId: TENANT,
+      now: () => new Date('2026-12-30T12:01:00Z'),
+      clientFactory: () => client as unknown as FederationPeerClient,
+    });
+    expect(await poller.checkOnce()).toBe(1);
+    expect(client.getTaskStatus).toHaveBeenCalledWith('remote-task');
+    const polled = await f.scoped((unit) =>
+      new FederationSessionLinkRepository(unit).findById(link.link_id)
+    );
+    expect(polled).toMatchObject({ status: 'completed', next_poll_at: null });
+    // Terminal links are no longer due.
+    expect(await poller.checkOnce()).toBe(0);
+  });
+
+  dbTest('marks links unreachable when their peer is disabled', async ({ db: raw }) => {
+    const client = fakeClient();
+    const f = await fixture(raw, client);
+    const peer = await f.addPeer();
+    const link = await f.run(() =>
+      f.service.dispatch(
+        { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'go' },
+        f.params
+      )
+    );
+    await f.run(() => f.service.patchPeer(peer.peer_id, { enabled: false }));
+    const poller = new FederationLinkPoller(f.db, {
+      tenantId: TENANT,
+      now: () => new Date('2026-12-30T12:01:00Z'),
+      clientFactory: () => client as unknown as FederationPeerClient,
+    });
+    await poller.checkOnce();
+    expect(client.getTaskStatus).not.toHaveBeenCalled();
+    expect(
+      await f.scoped((unit) => new FederationSessionLinkRepository(unit).findById(link.link_id))
+    ).toMatchObject({ status: 'unreachable' });
+  });
+});

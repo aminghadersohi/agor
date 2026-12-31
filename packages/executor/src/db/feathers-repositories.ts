@@ -35,6 +35,13 @@ import { MessageRole } from '@agor/core/types';
 export class FeathersMessagesRepository {
   constructor(private client: AgorClient) {}
 
+  async findRecentBySessionId(sessionId: SessionID): Promise<Message[]> {
+    const result = await this.client.service('messages').find({
+      query: { session_id: sessionId, $sort: { index: -1 }, $limit: 24 },
+    });
+    return Array.isArray(result) ? result : result.data;
+  }
+
   /** The daemon may have pre-written the Task's prompt; fetch only that guard row. */
   async findInitialUserMessagesByTaskId(taskId: TaskID): Promise<Message[]> {
     const result = await this.client.service('messages').find({

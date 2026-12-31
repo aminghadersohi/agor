@@ -96,6 +96,7 @@ function migrationTenantTables(): string[] {
   const scheduleFailureMigration = readRepoFile(
     'packages/core/drizzle/postgres/9034_schedule_failure_notifications.sql'
   );
+  const federationMigration = readRepoFile('packages/core/drizzle/postgres/9037_federation.sql');
   const retiredTables = retiredTenantTables();
   return [
     ...new Set(
@@ -132,6 +133,7 @@ function migrationTenantTables(): string[] {
           /CREATE TABLE IF NOT EXISTS "([^"]+)" \([\s\S]*?"tenant_id"/g
         ),
         ...scheduleFailureMigration.matchAll(/CREATE TABLE "([^"]+)" \([\s\S]*?"tenant_id"/g),
+        ...federationMigration.matchAll(/CREATE TABLE "([^"]+)" \([\s\S]*?"tenant_id"/g),
         ...teamsGatewayHaMigration.matchAll(/CREATE TABLE "([^"]+)" \([\s\S]*?"tenant_id"/g),
       ]
         .map((m) => m[1])
@@ -166,6 +168,7 @@ function rlsPolicyTables(): string[] {
     readRepoFile('packages/core/drizzle/postgres/0117_opencode_checkpoint_attempts.sql'),
     readRepoFile('packages/core/drizzle/postgres/9032_session_attention_states.sql'),
     readRepoFile('packages/core/drizzle/postgres/9034_schedule_failure_notifications.sql'),
+    readRepoFile('packages/core/drizzle/postgres/9037_federation.sql'),
   ].join('\n');
   const retiredTables = retiredTenantTables();
   return [
@@ -293,6 +296,21 @@ describe('Postgres multitenancy schema coverage', () => {
     expect(migration).toContain('"expires_at" < CURRENT_TIMESTAMP');
     expect(migration).toContain("= 'upload_maintenance'");
     expect(migration).not.toContain('WITH CHECK');
+  });
+
+  it('limits federation link discovery to due rows and an explicit capability', () => {
+    const migration = readRepoFile('packages/core/drizzle/postgres/9037_federation.sql');
+    const policy = migration.match(
+      /CREATE POLICY "federation_session_link_discovery"[\s\S]*?;/
+    )?.[0];
+
+    expect(policy).toBeDefined();
+    expect(policy).toContain('FOR SELECT');
+    expect(policy).toContain('"next_poll_at" <= CURRENT_TIMESTAMP');
+    expect(policy).toContain("= 'federation_link_discovery'");
+    expect(policy).not.toContain('WITH CHECK');
+    // Peers (and their sealed keys) are never visible to system discovery.
+    expect(migration).not.toMatch(/CREATE POLICY "[^"]*" ON "federation_peers" FOR SELECT/);
   });
 
   it('limits scheduler discovery to enabled rows and an explicit capability', () => {

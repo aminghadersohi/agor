@@ -26,6 +26,7 @@ export * from './discord-message-deliveries';
 export * from './environment-commands';
 export * from './environment-health';
 export * from './executor-session-token-authorities';
+export * from './federation';
 export * from './gateway-channels';
 export * from './gateway-chat-commands';
 export { deliveryMessageText } from './gateway-delivery-outbox';

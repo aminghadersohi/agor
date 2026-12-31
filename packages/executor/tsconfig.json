@@ -17,6 +17,6 @@
     "outDir": "./dist",
     "rootDir": "./src"
   },
-  "include": ["src/**/*"],
+  "include": ["src/**/*", "src/sdk-handlers/claude/claude-settings.json"],
   "exclude": ["node_modules", "dist", "test", "**/*.test.ts"]
 }

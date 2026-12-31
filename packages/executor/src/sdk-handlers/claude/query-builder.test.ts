@@ -839,6 +839,45 @@ describe('setupQuery - Local Settings Support', () => {
     expect(callArgs.options).not.toHaveProperty('env.CLAUDE_CONFIG_DIR');
   });
 
+  it('reports the transcript it resumes or forks, so a missing one can be traced', async () => {
+    const now = new Date().toISOString();
+    const base = {
+      branch_id: 'test-branch' as BranchID,
+      created_at: now,
+      last_updated: now,
+    };
+
+    const resumeDeps = createMockDeps();
+    vi.mocked(resumeDeps.sessionsRepo.findById).mockResolvedValue({
+      ...base,
+      session_id: 'own-session' as SessionID,
+      sdk_session_id: 'own-sdk-session',
+    } as any);
+    const resumed = await setupQuery('own-session' as SessionID, 'continue', resumeDeps);
+    expect(resumed.resumeTarget).toEqual({
+      sdkSessionId: 'own-sdk-session',
+      cwd: vi.mocked(Claude.query).mock.calls.at(-1)![0].options.cwd,
+    });
+
+    const forkDeps = createMockDeps();
+    vi.mocked(forkDeps.sessionsRepo.findById)
+      .mockResolvedValueOnce({
+        ...base,
+        session_id: 'fork-session' as SessionID,
+        genealogy: { forked_from_session_id: 'parent-session' as SessionID },
+      } as any)
+      .mockResolvedValueOnce({ ...base, sdk_session_id: 'parent-sdk-session' } as any);
+    const forked = await setupQuery('fork-session' as SessionID, 'continue', forkDeps);
+    expect(forked.resumeTarget).toEqual({
+      sdkSessionId: 'parent-sdk-session',
+      forkedFromSessionId: 'parent-session',
+      cwd: vi.mocked(Claude.query).mock.calls.at(-1)![0].options.cwd,
+    });
+
+    const fresh = await setupQuery('test-session' as SessionID, 'hi', createMockDeps());
+    expect(fresh.resumeTarget).toBeUndefined();
+  });
+
   it.each(['root', 'fork', 'nested-fork', 'spawn'])(
     'sends trusted current identity on first and resumed %s queries without changing user input',
     async (kind) => {
@@ -934,6 +973,8 @@ describe('setupQuery - Local Settings Support', () => {
       byteLength: Buffer.byteLength(sentinel),
     });
     expect(JSON.stringify(setup.getStderrMetadata())).not.toContain(sentinel);
+    captureStderr('Invalid API key\n');
+    expect(setup.getStderrMetadata().diagnostic).toBe('Invalid API key');
   });
 
   // Pin the literal disallow list so a stray edit to the constant
@@ -1622,32 +1663,35 @@ describe('setupQuery - Local Settings Support', () => {
     }
   });
 
-  it.each(['claude-opus-5-5', 'claude-opus-5-5[1m]', 'claude-sonnet-5-5'])(
-    'passes %s unchanged to the bundled SDK runtime',
-    async (model) => {
-      const deps = createMockDeps();
-      const session = await deps.sessionsRepo.findById('test-session' as SessionID);
-      if (!session) throw new Error('Missing test session');
-      vi.mocked(deps.sessionsRepo.findById).mockResolvedValue({
-        ...session,
-        model_config: {
-          mode: 'alias',
-          model,
-          effort: 'high',
-          updated_at: new Date().toISOString(),
-        },
-      });
+  it.each([
+    'claude-opus-5-6',
+    'claude-sonnet-5-6',
+    'claude-opus-5-5',
+    'claude-opus-5-5[1m]',
+    'claude-sonnet-5-5',
+  ])('passes %s unchanged to the bundled SDK runtime', async (model) => {
+    const deps = createMockDeps();
+    const session = await deps.sessionsRepo.findById('test-session' as SessionID);
+    if (!session) throw new Error('Missing test session');
+    vi.mocked(deps.sessionsRepo.findById).mockResolvedValue({
+      ...session,
+      model_config: {
+        mode: 'alias',
+        model,
+        effort: 'high',
+        updated_at: new Date().toISOString(),
+      },
+    });
 
-      await setupQuery('test-session' as SessionID, 'test prompt', deps);
+    await setupQuery('test-session' as SessionID, 'test prompt', deps);
 
-      const { options } = claudeQuery.mock.calls[0][0];
-      expect(options.model).toBe(model);
-      expect(options.effort).toBe('high');
-      expect(options.pathToClaudeCodeExecutable).toBeUndefined();
-      expect(options.betas).toBeUndefined();
-      expect(options.fallbackModel).toBeUndefined();
-    }
-  );
+    const { options } = claudeQuery.mock.calls[0][0];
+    expect(options.model).toBe(model);
+    expect(options.effort).toBe('high');
+    expect(options.pathToClaudeCodeExecutable).toBeUndefined();
+    expect(options.betas).toBeUndefined();
+    expect(options.fallbackModel).toBeUndefined();
+  });
 
   it('passes session advisorModel through the --advisor CLI flag, NOT settings', async () => {
     const deps = createMockDeps();
@@ -1671,7 +1715,12 @@ describe('setupQuery - Local Settings Support', () => {
     // EACCES regression guard: we must NOT pass `settings` as an object, which
     // makes the CLI materialize a content-addressed /tmp/claude-settings-*.json
     // that collides across sessions/users (EACCES on open). See query-builder.ts.
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
+    const { readFile } = await import('node:fs/promises');
+    expect(JSON.parse(await readFile(callArgs.options.settings, 'utf8'))).toEqual({
+      cleanupPeriodDays: 3650,
+    });
+    expect(callArgs.options.settingSources).toEqual(['user', 'project', 'local']);
   });
 
   it('passes advisorModel [1m] through to Claude Code without translating it to a beta', async () => {
@@ -1691,7 +1740,8 @@ describe('setupQuery - Local Settings Support', () => {
 
     const callArgs = claudeQuery.mock.calls[0][0];
     expect(callArgs.options.extraArgs).toMatchObject({ advisor: 'claude-opus-4-7[1m]' });
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
+
     expect(callArgs.options.betas).toBeUndefined();
   });
 
@@ -1716,7 +1766,7 @@ describe('setupQuery - Local Settings Support', () => {
     expect(
       (callArgs.options.extraArgs as Record<string, unknown> | undefined)?.advisor
     ).toBeUndefined();
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
   });
 
   it('ignores a whitespace-only advisorModel (no --advisor, no settings)', async () => {
@@ -1738,7 +1788,7 @@ describe('setupQuery - Local Settings Support', () => {
     expect(
       (callArgs.options.extraArgs as Record<string, unknown> | undefined)?.advisor
     ).toBeUndefined();
-    expect(callArgs.options.settings).toBeUndefined();
+    expect(typeof callArgs.options.settings).toBe('string');
   });
 });
 

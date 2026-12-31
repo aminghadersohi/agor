@@ -46,6 +46,7 @@ import { ArtifactsTable } from './ArtifactsTable';
 import { BoardsTable } from './BoardsTable';
 import { BranchesTable } from './BranchesTable';
 import { CardTypesPanel } from './CardTypesPanel';
+import { FederationTab } from './FederationTab';
 import { GatewayChannelsTable } from './GatewayChannelsTable';
 import { GroupsTable } from './GroupsTable';
 import { PowerManagementTab } from './PowerManagementTab';
@@ -208,6 +209,7 @@ const SettingsModalContent: React.FC<SettingsModalProps> = ({
         case 'agentic-tools':
         case 'gateway':
         case 'power':
+        case 'federation':
         case 'groups':
         case 'workspace-preferences':
           return isAdmin;
@@ -406,6 +408,8 @@ const SettingsModalContent: React.FC<SettingsModalProps> = ({
     switch (activeTab) {
       case 'power':
         return <PowerManagementTab client={client} currentUser={currentUser} />;
+      case 'federation':
+        return <FederationTab client={client} currentUser={currentUser} />;
       case 'boards':
         return (
           <BoardsTable

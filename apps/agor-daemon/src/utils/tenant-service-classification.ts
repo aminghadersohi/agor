@@ -234,6 +234,26 @@ export const TENANT_SERVICE_CLASSIFICATIONS: Record<string, TenantServiceClassif
     scopeClass: 'scoped',
     why: 'Fork power management. Registered through createTenantScopedAuthenticatedRouteRegistrar (transaction: false); reads and patches one tenant-owned Session row in the armed request scope.',
   },
+  'federation-peers': {
+    scopeClass: 'identity-only',
+    why: 'Fork LAN federation (admin-only). Registered through createTenantScopedAuthenticatedRouteRegistrar with transaction: false; peer CRUD runs each read/write in its own short tenant unit via TenantBoundDataAccess.',
+  },
+  'federation-peers/:id/test': {
+    scopeClass: 'identity-only',
+    why: 'Fork LAN federation (admin-only). Registered through createTenantScopedAuthenticatedRouteRegistrar with transaction: false; probes the peer over HTTP outside any unit, then records the status in one short write unit.',
+  },
+  'federation/capacity': {
+    scopeClass: 'identity-only',
+    why: 'Fork LAN federation (admin-only). Registered through createTenantScopedAuthenticatedRouteRegistrar with transaction: false; reads host load from os and one short tenant read counting active Tasks.',
+  },
+  'federation/dispatch': {
+    scopeClass: 'identity-only',
+    why: 'Fork LAN federation (admin-only). Registered through createTenantScopedAuthenticatedRouteRegistrar with transaction: false; reads the local branch/repo through their services with caller params, calls the peer MCP outside any unit, then writes one link row in a short unit.',
+  },
+  'federation-session-links': {
+    scopeClass: 'identity-only',
+    why: 'Fork LAN federation (admin-only). Registered through createTenantScopedAuthenticatedRouteRegistrar with transaction: false; one short tenant read of link rows.',
+  },
   'branches/:id/front-desk': {
     scopeClass: 'scoped',
     why: 'Fork teammate front desk. Registered through createTenantScopedAuthenticatedRouteRegistrar; reads and compare-and-swaps tenant-owned branch_front_desk_sessions rows under the tenant authorization fence in the armed request scope.',

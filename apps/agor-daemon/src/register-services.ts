@@ -35,6 +35,7 @@ import {
   resolveClaudeOAuthCapability,
   resolveDeploymentAgenticToolPolicy,
   resolveExecutionSecurityMode,
+  resolveExternalLaunchSettings,
   resolveMcpOAuthCallbackUrlsForOrigin,
   resolveMultiTenancyConfig,
 } from '@agor/core/config';
@@ -1004,7 +1005,11 @@ export async function registerServices(ctx: RegisterServicesContext): Promise<Re
     app.service('gateway-channels/app-info').publish(() => []);
 
     app.use('/thread-session-map', createThreadSessionMapService(db));
-    const gatewayService = createGatewayService(db, app);
+    const gatewayService = createGatewayService(
+      db,
+      app,
+      resolveExternalLaunchSettings(config).settings.enabled
+    );
     app.use('/gateway', gatewayService, {
       // Only expose the inbound gateway entrypoint and existing route hook
       // externally. Proactive outbound emits are intentionally invoked through
@@ -1066,7 +1071,8 @@ export async function registerServices(ctx: RegisterServicesContext): Promise<Re
     db,
     config,
     claudeRuntimeCredentials,
-    claudeBackendOAuth
+    claudeBackendOAuth,
+    sessionTokenService
   );
   configService.app = app;
   app.use(

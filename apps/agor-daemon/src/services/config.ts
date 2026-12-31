@@ -33,10 +33,15 @@ import type {
 } from '@agor/core/types';
 import { isAgenticToolName } from '@agor/core/types';
 import {
+  type AuthenticatedTaskExecutorRuntimeAuthority,
   authenticatedTaskExecutorRuntimeAuthority,
   authenticatedTaskExecutorRuntimeScope,
   matchesTaskExecutorRuntimeScope,
 } from '../auth/executor-runtime-scope.js';
+import {
+  buildTaskRuntimeAuthorityScope,
+  type TaskTokenAuthorityChecker,
+} from '../auth/task-runtime-authority-scope.js';
 import type { ClaudeBackendOAuth } from './claude-backend-oauth.js';
 import {
   resolveExecutionCredentialHome,
@@ -76,9 +81,22 @@ export class ConfigService {
     db: TenantScopeAwareDatabase,
     private readonly config: DeepReadonly<AgorConfig> = {},
     private readonly claudeRuntimeCredentials?: ClaudeRuntimeCredentialResolverLike,
-    private readonly claudeBackendOAuth?: ClaudeBackendOAuth
+    private readonly claudeBackendOAuth?: ClaudeBackendOAuth,
+    private readonly taskTokenAuthority?: TaskTokenAuthorityChecker
   ) {
     this.db = db;
+  }
+
+  /** Same scope as Task heartbeats, so SQLite consults the in-process token map. */
+  private async assertRuntimeCredentialAuthority(
+    db: ConstructorParameters<typeof TaskRepository>[0],
+    taskId: TaskID,
+    authority: AuthenticatedTaskExecutorRuntimeAuthority
+  ): Promise<void> {
+    await new TaskRepository(db).assertRuntimeCredentialAuthority(
+      taskId,
+      await buildTaskRuntimeAuthorityScope(db, authority, this.taskTokenAuthority)
+    );
   }
 
   /**
@@ -233,12 +251,7 @@ export class ConfigService {
         throw new Forbidden('A live task executor is required to validate this provider model.');
       }
       await runWithTenantDatabaseScope(this.db, authority.tenantId, (db) =>
-        new TaskRepository(db).assertRuntimeCredentialAuthority(taskId, {
-          token_fingerprint: authority.tokenFingerprint,
-          principal_user_id: authority.userId,
-          session_id: authority.sessionId,
-          branch_id: authority.branchId,
-        })
+        this.assertRuntimeCredentialAuthority(db, taskId, authority)
       );
     }
 
@@ -262,12 +275,7 @@ export class ConfigService {
       }
       const assertTask = async () => {
         await runWithTenantDatabaseScope(this.db, authority.tenantId, (db) =>
-          new TaskRepository(db).assertRuntimeCredentialAuthority(taskId, {
-            token_fingerprint: authority.tokenFingerprint,
-            principal_user_id: authority.userId,
-            session_id: authority.sessionId,
-            branch_id: authority.branchId,
-          })
+          this.assertRuntimeCredentialAuthority(db, taskId, authority)
         );
         const session = await this.app
           ?.service('sessions')
@@ -417,7 +425,14 @@ export function createConfigService(
   db: TenantScopeAwareDatabase,
   config: DeepReadonly<AgorConfig>,
   claudeRuntimeCredentials?: ClaudeRuntimeCredentialResolverLike,
-  claudeBackendOAuth?: ClaudeBackendOAuth
+  claudeBackendOAuth?: ClaudeBackendOAuth,
+  taskTokenAuthority?: TaskTokenAuthorityChecker
 ): ConfigService {
-  return new ConfigService(db, config, claudeRuntimeCredentials, claudeBackendOAuth);
+  return new ConfigService(
+    db,
+    config,
+    claudeRuntimeCredentials,
+    claudeBackendOAuth,
+    taskTokenAuthority
+  );
 }

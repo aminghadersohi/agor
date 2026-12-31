@@ -6,6 +6,7 @@
  */
 
 import * as fs from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { loadManagedAgenticToolSdk } from '@agor/core/agentic-integrations';
 import { shortId } from '@agor/core/db';
 import { validateDirectory } from '@agor/core/lib/validation';
@@ -27,6 +28,7 @@ import type {
 import { isGatewaySession, MCP_CLIENT_HINT_HEADER, MCP_CLIENT_HINTS } from '@agor/core/types';
 import type * as ClaudeSdk from '@anthropic-ai/claude-agent-sdk';
 import { McpAuthDiagnosticAccumulator } from '../../diagnostics/mcp-auth-diagnostic-accumulator.js';
+import { checkTranscript } from './transcript.js';
 
 type PermissionMode = ClaudeSdk.PermissionMode;
 type Options = ClaudeSdk.Options;
@@ -162,6 +164,18 @@ function projectedClaudeMcpConfig(servers: MCPServer[], alwaysLoad: boolean): MC
   return config;
 }
 
+/**
+ * Where a resumed query looked for its transcript. Kept for diagnostics when the
+ * CLI reports the conversation missing: the id is the only way back to it.
+ */
+export interface ClaudeResumeTarget {
+  sdkSessionId: string;
+  /** Set when the query forked the parent's conversation instead of resuming its own. */
+  forkedFromSessionId?: SessionID;
+  /** The CLI keys transcripts by working directory, so a moved branch path hides them. */
+  cwd: string;
+}
+
 export async function setupQuery(
   sessionId: SessionID,
   prompt: string,
@@ -176,8 +190,10 @@ export async function setupQuery(
 ): Promise<{
   query: InterruptibleQuery;
   resolvedModel: string;
-  getStderrMetadata: () => { hasStderr: boolean; byteLength: number };
+  getStderrMetadata: () => { hasStderr: boolean; byteLength: number; diagnostic?: string };
   refreshMcp?: (request: MCPRuntimeRefreshRequest) => Promise<MCPRuntimeReprojection>;
+  /** The saved conversation this query asked the CLI to resume, if any. */
+  resumeTarget?: ClaudeResumeTarget;
 }> {
   const { taskId, permissionMode, resume = true, abortController, promptOrigin } = options;
 
@@ -205,11 +221,13 @@ export async function setupQuery(
 
   // Determine CWD from branch (if session has one)
   let cwd = process.cwd();
+  let resolvedBranch = false;
   if (session.branch_id && deps.branchesRepo) {
     try {
       const branch = await deps.branchesRepo.findById(session.branch_id);
       if (branch) {
         cwd = resolveExecutorWorkingDirectory(branch.path);
+        resolvedBranch = true;
       } else {
         console.warn(
           `⚠️  Session ${sessionId} references non-existent branch ${session.branch_id}, using process.cwd(): ${cwd}`
@@ -257,8 +275,8 @@ export async function setupQuery(
   // Get Claude Code path
 
   // Provider stderr may contain MCP URLs/headers, credentials, or reflected
-  // payloads. Retain only bounded scalar metadata; raw bytes never cross this
-  // callback or become available to later logging code.
+  // payloads. Retain only scalar metadata and exact, closed diagnostics.
+  let diagnostic: string | undefined;
   let stderrByteLength = 0;
 
   // Keep orientation stable; refresh identity on every query, including fork/resume.
@@ -272,6 +290,9 @@ export async function setupQuery(
       preset: 'claude_code',
       append: `${withAgorSkillsIndex(agorSystemPrompt)}\n\n${renderAgorSessionIdentity(sessionId)}`,
     },
+    // Merge an Agor-owned file as the flag layer, never rewrite a user's
+    // settings or materialize inline JSON in a shared temp directory.
+    settings: fileURLToPath(new URL('./claude-settings.json', import.meta.url)),
     settingSources: ['user', 'project', 'local'], // Load user + project + local permissions, auto-loads CLAUDE.md
     // SDK 0.3.233+ omits task-list tools on newer model families unless the
     // embedding application opts in. Agor reads their calls for the sticky
@@ -285,6 +306,18 @@ export async function setupQuery(
     // Enable token-level streaming (yields partial messages as tokens arrive)
     includePartialMessages: true,
     stderr: (data: unknown) => {
+      if ((typeof data === 'string' || Buffer.isBuffer(data)) && data.length <= 160) {
+        const line = data.toString().trim();
+        if (
+          /^(?:Invalid API key|Not logged in|Rate limit exceeded|Credit balance is too low|Connection refused)$/i.test(
+            line
+          ) ||
+          (typeof queryOptions.resume === 'string' &&
+            /^[a-f0-9-]{36}$/i.test(queryOptions.resume) &&
+            line === 'No conversation found with session ID: ' + queryOptions.resume)
+        )
+          diagnostic = line;
+      }
       const chunkByteLength =
         typeof data === 'string'
           ? Buffer.byteLength(data)
@@ -415,9 +448,7 @@ export async function setupQuery(
           `⚠️  [MCP] MCP servers were added after the last SDK sync - current session won't see them!`
         );
         console.warn(`   🔧 SOLUTION: Clearing sdk_session_id to force fresh session start`);
-        console.warn(
-          `   Previous SDK session: ${shortId(session.sdk_session_id)} (will be discarded)`
-        );
+        console.warn(`   Previous SDK session: ${session.sdk_session_id} (will be discarded)`);
 
         // Clear SDK session ID to force fresh start with new MCP config
         if (deps.sessionsRepo) {
@@ -427,28 +458,9 @@ export async function setupQuery(
         }
         // Don't set queryOptions.resume - start fresh
       } else {
-        // Check if session might be stale (prevents exit code 1 errors)
-        const hoursSinceUpdate = session.last_updated
-          ? (Date.now() - new Date(session.last_updated).getTime()) / (1000 * 60 * 60)
-          : 999;
-
-        const isLikelyStale =
-          hoursSinceUpdate > 24 || // Session older than 24 hours
-          !session.branch_id; // No branch = can't resume properly
-
-        if (isLikelyStale) {
-          console.warn(
-            `⚠️  Resume session ${shortId(session.sdk_session_id)} appears stale (${Math.round(hoursSinceUpdate)}h old) - starting fresh`
-          );
-
-          // Clear stale session ID to prevent exit code 1
-          if (deps.sessionsRepo) {
-            await deps.sessionsRepo.update(sessionId, { sdk_session_id: null });
-          }
-          // Don't set queryOptions.resume - start fresh
-        } else {
-          queryOptions.resume = session.sdk_session_id;
-        }
+        // Age alone says nothing about whether the transcript still exists.
+        if (resolvedBranch) await checkTranscript(cwd, session.sdk_session_id);
+        queryOptions.resume = session.sdk_session_id;
       }
     }
     // CASE 3: Fresh session (no genealogy, no sdk_session_id)
@@ -803,6 +815,7 @@ export async function setupQuery(
   const getStderrMetadata = () => ({
     hasStderr: stderrByteLength > 0,
     byteLength: stderrByteLength,
+    ...(diagnostic ? { diagnostic } : {}),
   });
 
   // Attach releaseInput() so callers can signal when post-result control requests are done.
@@ -959,5 +972,15 @@ export async function setupQuery(
     resolvedModel: model,
     getStderrMetadata,
     refreshMcp,
+    resumeTarget:
+      typeof queryOptions.resume === 'string'
+        ? {
+            sdkSessionId: queryOptions.resume,
+            ...(queryOptions.forkSession === true && session.genealogy?.forked_from_session_id
+              ? { forkedFromSessionId: session.genealogy.forked_from_session_id }
+              : {}),
+            cwd,
+          }
+        : undefined,
   };
 }
