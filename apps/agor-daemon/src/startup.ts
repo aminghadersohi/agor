@@ -1,3 +1,4 @@
+import { FederationLinkPoller } from './federation/link-poller.js';
 import { ScheduleFailureNotificationWorker } from './services/schedule-failure-notifications.js';
 /**
  * Startup & Shutdown
@@ -1008,6 +1009,14 @@ export async function startup(ctx: StartupContext): Promise<void> {
     tenantId: queueMultiTenancy.mode === 'static' ? queueMultiTenancy.static_tenant_id : undefined,
   });
   scheduleFailureNotificationWorker.start();
+  // Fork LAN federation: polls peers for the status of Sessions dispatched there.
+  // Single-tenant only (the routes refuse outbound peer calls otherwise), so a
+  // multi-tenant daemon never runs system-scope link discovery.
+  const federationLinkPoller =
+    queueMultiTenancy.mode === 'static'
+      ? new FederationLinkPoller(db, { tenantId: queueMultiTenancy.static_tenant_id })
+      : undefined;
+  federationLinkPoller?.start();
 
   // 7. Start scheduler service (background worker)
   const schedulerMultiTenancy = resolveMultiTenancyConfig(config);
@@ -1137,6 +1146,7 @@ export async function startup(ctx: StartupContext): Promise<void> {
       sessionAutoArchiveWorker?.stop();
       sessionReminderWorker?.stop();
       scheduleFailureNotificationWorker.stop();
+      federationLinkPoller?.stop();
 
       if (shouldContainLocalExecutorsOnShutdown(ctx.taskRuntimePolicy, ownedStandalonePostgres)) {
         // Preserve the historical single-daemon shutdown contract. The next

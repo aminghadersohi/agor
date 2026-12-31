@@ -755,6 +755,93 @@ describe('ConfigService.resolveApiKey', () => {
     }
   );
 
+  describe('standalone SQLite Task token authority', () => {
+    // A SQLite-shaped handle (has .run). `{}` mocks read as PostgreSQL, where the
+    // repository checks a durable token row itself and no in-process flag is needed.
+    const sqliteDb = { run: () => undefined };
+    const request = {
+      taskId: 'task-1' as TaskID,
+      keyName: 'ANTHROPIC_API_KEY',
+      tool: 'claude-code' as const,
+    };
+    const params = () => ({
+      provider: 'rest',
+      tenant: { tenant_id: 'tenant-1' },
+      user: { user_id: 'actor' },
+      authentication: {
+        strategy: 'jwt',
+        accessToken: 'synthetic-task-token',
+        payload: {
+          type: 'executor-session',
+          purpose: 'executor-task',
+          sub: 'actor',
+          tenant_id: 'tenant-1',
+          task_id: 'task-1',
+          session_id: 'session-1',
+          branch_id: 'branch-1',
+        },
+      },
+    });
+    function setup(checker?: { isTaskTokenAuthorityCurrent: ReturnType<typeof vi.fn> }) {
+      const service = new ConfigService(sqliteDb as never, {}, undefined, undefined, checker);
+      service.app = {
+        service: (name: string) => ({
+          get: async () =>
+            name === 'tasks'
+              ? { created_by: 'actor', session_id: 'session-1' }
+              : {
+                  created_by: 'actor',
+                  agentic_tool: 'claude-code',
+                  branch_id: 'branch-1',
+                  sdk_home_scope: 'branch',
+                },
+        }),
+      } as never;
+      return service;
+    }
+
+    it('passes the in-process token decision so a live SQLite executor gets its credential', async () => {
+      const checker = { isTaskTokenAuthorityCurrent: vi.fn(async () => true) };
+      await expect(setup(checker).resolveApiKey(request, params() as never)).resolves.toMatchObject(
+        { apiKey: 'resolved-test-key' }
+      );
+      expect(checker.isTaskTokenAuthorityCurrent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: 'tenant-1',
+          taskId: 'task-1',
+          sessionId: 'session-1',
+          branchId: 'branch-1',
+          userId: 'actor',
+          tokenFingerprint: expect.any(String),
+        })
+      );
+      expect(dbMocks.assertRuntimeCredentialAuthority).toHaveBeenCalledWith(
+        'task-1',
+        expect.objectContaining({ principal_user_id: 'actor', standalone_token_current: true })
+      );
+    });
+
+    it('forwards a revoked in-process token as not current', async () => {
+      const checker = { isTaskTokenAuthorityCurrent: vi.fn(async () => false) };
+      dbMocks.assertRuntimeCredentialAuthority.mockRejectedValueOnce(new Error('revoked'));
+      await expect(setup(checker).resolveApiKey(request, params() as never)).rejects.toThrow(
+        'revoked'
+      );
+      expect(dbMocks.assertRuntimeCredentialAuthority).toHaveBeenCalledWith(
+        'task-1',
+        expect.objectContaining({ standalone_token_current: false })
+      );
+      expect(configMocks.resolveApiKey).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when no token authority checker is wired', async () => {
+      await expect(setup().resolveApiKey(request, params() as never)).rejects.toThrow(
+        'Executor task token authority is unavailable'
+      );
+      expect(configMocks.resolveApiKey).not.toHaveBeenCalled();
+    });
+  });
+
   describe('backend Claude task-only delivery', () => {
     const request = {
       taskId: 'task-1' as TaskID,

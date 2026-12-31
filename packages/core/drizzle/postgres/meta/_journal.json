@@ -953,6 +953,13 @@
       "when": 1790208000027,
       "tag": "0120_kb_namespace_others_can_tighten",
       "breakpoints": true
+    },
+    {
+      "idx": 9048,
+      "version": "7",
+      "when": 1790208000028,
+      "tag": "9037_federation",
+      "breakpoints": true
     }
   ]
 }

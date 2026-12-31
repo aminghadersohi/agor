@@ -10,8 +10,10 @@ import type {
 import {
   canDismissBranchWorkspaceNotification,
   getTeammateConfig,
+  hasMinimumRole,
   isSessionExecuting,
   isTeammate,
+  ROLES,
   SessionStatus,
   sessionHasUnseenAttention,
 } from '@agor-live/client';
@@ -51,6 +53,7 @@ import {
 import { BranchWorkspaceStatus } from '../BranchWorkspaceStatus';
 import { EntityColorPicker } from '../EntityColorPicker';
 import { EnvironmentPill } from '../EnvironmentPill';
+import { FederationBranchControl } from '../Federation/FederationBranchControl';
 import { MarkdownPreview } from '../MarkdownRenderer';
 import { CreatedByTag } from '../metadata';
 import { IssuePill, PullRequestPill } from '../Pill';
@@ -671,6 +674,16 @@ const BranchCardComponent = ({
             />
           )}
           <div className={REACT_FLOW_NO_DRAG_CLASS}>
+            {/* Fork LAN federation: admin-only, renders nothing without a configured peer. */}
+            {!inPopover && !panelMode && (
+              <FederationBranchControl
+                client={client}
+                branchId={branch.branch_id}
+                branchName={branch.name}
+                enabled={hasMinimumRole(currentUser?.role, ROLES.ADMIN)}
+                disabled={isOperating || Boolean(branch.deletion_status)}
+              />
+            )}
             {onOpenTerminal && (
               <Button
                 type="text"

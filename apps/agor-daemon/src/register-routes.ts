@@ -8,6 +8,7 @@ import {
   BRANCH_WORKSPACE_NOTIFICATION_DISMISS_SERVICE,
   PRODUCT_ANALYTICS_SERVICE,
 } from '@agor/core/types';
+import { registerFederationRoutes } from './federation/routes.js';
 import { BranchWorkspaceNotificationService } from './services/branch-workspace-notification';
 import { ProductAnalyticsService } from './services/product-analytics.js';
 import { projectListSyncResult, stripListSyncQuery } from './utils/list-sync.js';
@@ -1357,6 +1358,15 @@ export async function registerRoutes(ctx: RegisterRoutesContext): Promise<void> 
     { find: { role: ROLES.VIEWER, action: 'view power admission' } },
     requireAuth
   );
+  // Fork-only LAN federation (admin-only). See context/concepts/federation.md.
+  registerFederationRoutes({
+    app,
+    db,
+    config,
+    jwtSecret,
+    requireAuth,
+    powerAdmission: () => toPowerAdmissionStatus(powerPolicyController.status()),
+  });
   powerPolicyController.subscribe((transition) => {
     const tenantConfig = resolveMultiTenancyConfig(config);
     if (tenantConfig.mode !== 'static') return;

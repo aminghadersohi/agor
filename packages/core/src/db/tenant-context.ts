@@ -45,6 +45,7 @@ export type TenantDatabaseScope = TenantOwnedDatabaseScope | SystemDatabaseScope
 export type SystemDatabaseCapability =
   | 'api_key_host_tenant_discovery'
   | 'environment_health_discovery'
+  | 'federation_link_discovery'
   | 'gateway_listener_discovery'
   | 'discord_message_delivery_discovery'
   | 'teams_gateway_ingress_discovery'

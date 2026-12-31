@@ -34,6 +34,13 @@ import type {
   CreateAgenticToolPreset,
   CreateMCPServerInput,
   CreateSessionInput,
+  FederationCapacity,
+  FederationDispatchRequest,
+  FederationPeer,
+  FederationPeerCreate,
+  FederationPeerPatch,
+  FederationPeerStatus,
+  FederationSessionLink,
   GatewayChannel,
   GatewayChannelCreateData,
   GatewayChannelPatchData,
@@ -375,6 +382,40 @@ export interface PowerManagementService {
 }
 
 /** Redacted, read-only admission projection readable by every tenant member. */
+/** Fork LAN federation (admin-only). See context/concepts/federation.md. */
+export interface FederationPeersService {
+  find(params?: Params): Promise<FederationPeer[]>;
+  get(id: string, params?: Params): Promise<FederationPeer>;
+  create(data: FederationPeerCreate, params?: Params): Promise<FederationPeer>;
+  patch(id: string, data: FederationPeerPatch, params?: Params): Promise<FederationPeer>;
+  remove(id: string, params?: Params): Promise<FederationPeer>;
+}
+
+export interface FederationPeerTestService {
+  create(data: Record<string, never>, params?: Params): Promise<FederationPeerStatus>;
+}
+
+export interface FederationCapacityService {
+  find(params?: Params): Promise<FederationCapacity>;
+}
+
+export interface FederationDispatchService {
+  create(data: FederationDispatchRequest, params?: Params): Promise<FederationSessionLink>;
+}
+
+export interface FederationSessionLinksService {
+  find(
+    params?: Params & {
+      query?: {
+        peer_id?: string;
+        local_board_id?: string;
+        local_branch_id?: string;
+        $limit?: number;
+      };
+    }
+  ): Promise<FederationSessionLink[]>;
+}
+
 export interface PowerAdmissionService {
   find(params?: Params): Promise<PowerAdmissionStatus>;
   on(event: 'patched', handler: (data: PowerAdmissionStatus) => void): void;
@@ -1068,6 +1109,11 @@ export interface AgorClient
   service(path: 'power-management'): PowerManagementService;
   service(path: 'power-management/admission'): PowerAdmissionService;
   service(path: 'power-management/essential-sessions'): PowerEssentialSessionsService;
+  service(path: 'federation-peers'): FederationPeersService;
+  service(path: `federation-peers/${string}/test`): FederationPeerTestService;
+  service(path: 'federation/capacity'): FederationCapacityService;
+  service(path: 'federation/dispatch'): FederationDispatchService;
+  service(path: 'federation-session-links'): FederationSessionLinksService;
   service(path: `sessions/${string}/power-priority`): SessionPowerPriorityService;
   service(path: `branches/${string}/front-desk`): BranchFrontDeskService;
   service(path: `branches/${string}/skills`): BranchSkillsService;

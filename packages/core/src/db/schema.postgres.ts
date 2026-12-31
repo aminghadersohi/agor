@@ -12,6 +12,7 @@ import type {
   CodexApprovalPolicy,
   CodexSandboxMode,
   EffortLevel,
+  FederationPeerStatus,
   Message,
   PermissionMode,
   RepoCleanupPolicy,
@@ -4382,5 +4383,59 @@ export const scheduleFailureNotifications = pgTable(
   },
   (table) => ({
     dueIdx: index('schedule_failure_notifications_due_idx').on(table.status, table.next_attempt_at),
+  })
+);
+
+/** Fork LAN federation peers. The API key is sealed with the master secret and never read back out. */
+export const federationPeers = pgTable(
+  'federation_peers',
+  {
+    tenant_id: text('tenant_id').notNull().default('default'),
+    peer_id: text('peer_id').primaryKey(),
+    name: text('name').notNull(),
+    base_url: text('base_url').notNull(),
+    ui_url: text('ui_url'),
+    remote_board_id: text('remote_board_id'),
+    api_key_encrypted: text('api_key_encrypted').notNull(),
+    api_key_hint: text('api_key_hint'),
+    enabled: t.bool('enabled').notNull().default(true),
+    created_by: text('created_by').notNull(),
+    created_at: t.timestamp('created_at').notNull(),
+    updated_at: t.timestamp('updated_at').notNull(),
+    last_seen_at: t.timestamp('last_seen_at'),
+    last_status: t.json<FederationPeerStatus>('last_status'),
+  },
+  (table) => ({
+    nameIdx: uniqueIndex('federation_peers_tenant_name_idx').on(table.tenant_id, table.name),
+  })
+);
+
+/** Soft-identity links to Sessions dispatched onto a peer; polled for status, never pushed. */
+export const federationSessionLinks = pgTable(
+  'federation_session_links',
+  {
+    tenant_id: text('tenant_id').notNull().default('default'),
+    link_id: text('link_id').primaryKey(),
+    peer_id: text('peer_id').notNull(),
+    local_branch_id: text('local_branch_id'),
+    local_board_id: text('local_board_id'),
+    remote_repo_id: text('remote_repo_id').notNull(),
+    remote_branch_id: text('remote_branch_id').notNull(),
+    remote_session_id: text('remote_session_id').notNull(),
+    remote_task_id: text('remote_task_id'),
+    remote_url: text('remote_url').notNull(),
+    title: text('title'),
+    status: text('status').notNull().default('dispatched'),
+    last_error: text('last_error'),
+    created_by: text('created_by').notNull(),
+    created_at: t.timestamp('created_at').notNull(),
+    updated_at: t.timestamp('updated_at').notNull(),
+    last_polled_at: t.timestamp('last_polled_at'),
+    next_poll_at: t.timestamp('next_poll_at'),
+  },
+  (table) => ({
+    pollIdx: index('federation_session_links_poll_idx').on(table.next_poll_at, table.link_id),
+    boardIdx: index('federation_session_links_board_idx').on(table.tenant_id, table.local_board_id),
+    peerIdx: index('federation_session_links_peer_idx').on(table.tenant_id, table.peer_id),
   })
 );

@@ -61,6 +61,7 @@ import { registerBranchTools } from './tools/branches.js';
 import { registerCardTypeTools } from './tools/card-types.js';
 import { registerCardTools } from './tools/cards.js';
 import { registerEnvironmentTools } from './tools/environment.js';
+import { registerFederationTools } from './tools/federation.js';
 import { registerGatewayChannelTools } from './tools/gateway-channels.js';
 import { registerKnowledgeTools } from './tools/knowledge.js';
 import { registerMcpServerTools } from './tools/mcp-servers.js';
@@ -272,6 +273,7 @@ const DOMAIN_TOOL_REGISTRARS: DomainToolRegistrar[] = [
   { domain: 'profile-images', register: registerProfileImageTools },
   { domain: 'analytics', register: registerAnalyticsTools },
   { domain: 'power', register: registerPowerTools },
+  { domain: 'federation', register: registerFederationTools },
   { domain: 'mcp-servers', register: registerMcpServerTools },
   { domain: 'gateway', register: registerGatewayChannelTools },
   {
