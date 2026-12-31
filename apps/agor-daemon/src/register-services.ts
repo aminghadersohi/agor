@@ -1071,7 +1071,8 @@ export async function registerServices(ctx: RegisterServicesContext): Promise<Re
     db,
     config,
     claudeRuntimeCredentials,
-    claudeBackendOAuth
+    claudeBackendOAuth,
+    sessionTokenService
   );
   configService.app = app;
   app.use(

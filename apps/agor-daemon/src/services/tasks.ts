@@ -91,6 +91,7 @@ import {
 } from '@agor/core/types';
 import { DrizzleService, type Query } from '../adapters/drizzle';
 import { authenticatedTaskExecutorRuntimeAuthority } from '../auth/executor-runtime-scope.js';
+import { buildTaskRuntimeAuthorityScope } from '../auth/task-runtime-authority-scope.js';
 import { getDaemonMetrics } from '../metrics/index.js';
 import {
   recordDispatchClaim,
@@ -2337,27 +2338,10 @@ export class TasksService extends DrizzleService<Task, Partial<Task>, TaskParams
   }
 
   /** PostgreSQL checks the durable token row in-transaction; SQLite uses the in-process map. */
-  private async runtimeAuthorityScope(
+  private runtimeAuthorityScope(
     authority: NonNullable<ReturnType<typeof authenticatedTaskExecutorRuntimeAuthority>>
   ): Promise<TaskRuntimeAuthorityScope> {
-    const scope: TaskRuntimeAuthorityScope = {
-      token_fingerprint: authority.tokenFingerprint,
-      principal_user_id: authority.userId,
-      session_id: authority.sessionId,
-      branch_id: authority.branchId,
-    };
-    if (isPostgresDatabaseHandle(this.db)) return scope;
-    const check = this.executorCredentialRevoker?.isTaskTokenAuthorityCurrent;
-    if (!check) throw new Error('Executor task token authority is unavailable');
-    scope.standalone_token_current = await check.call(this.executorCredentialRevoker, {
-      tenantId: authority.tenantId,
-      tokenFingerprint: authority.tokenFingerprint,
-      sessionId: authority.sessionId,
-      taskId: authority.taskId,
-      branchId: authority.branchId,
-      userId: authority.userId,
-    });
-    return scope;
+    return buildTaskRuntimeAuthorityScope(this.db, authority, this.executorCredentialRevoker);
   }
 
   /** Require the live executor of a hosted OpenCode Task and its checkpoint holder id. */
