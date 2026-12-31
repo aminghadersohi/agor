@@ -3,6 +3,10 @@ import type {
   FederationErrorCode,
   FederationLinkStatus,
 } from '@agor/core/types';
+import {
+  MAX_BRANCH_FILESYSTEM_READY_WAIT_TIMEOUT_MS,
+  MIN_BRANCH_FILESYSTEM_READY_WAIT_TIMEOUT_MS,
+} from '../mcp/branch-filesystem-readiness';
 
 /**
  * Outbound client for one federation peer: another Agor daemon on the LAN.
@@ -31,10 +35,23 @@ export interface FederationPeerClientOptions {
   fetch?: FetchLike;
   /** Probe/poll timeout. Branch creation uses {@link branchTimeoutMs}. */
   timeoutMs?: number;
+  /**
+   * Total budget for creating a peer branch and waiting for it to be ready,
+   * across the create call and any follow-up readiness polls.
+   */
   branchTimeoutMs?: number;
   /** Session creation runs the peer's prompt admission; slower than a probe. */
   sessionTimeoutMs?: number;
+  /** Clock override for tests. */
+  now?: () => number;
 }
+
+/** Headroom between the peer-side readiness wait and our HTTP deadline. */
+const READY_WAIT_HTTP_SLACK_MS = 10_000;
+/** Hard cap on follow-up readiness polls, in case a peer returns early. */
+const MAX_READY_POLLS = 50;
+
+type BranchReadiness = { outcome?: string; error?: string; message?: string };
 
 export interface RemoteRepoMatch {
   repo_id: string;
@@ -219,6 +236,7 @@ export class FederationPeerClient {
   private readonly timeoutMs: number;
   private readonly branchTimeoutMs: number;
   private readonly sessionTimeoutMs: number;
+  private readonly now: () => number;
   private rpcId = 0;
 
   constructor(options: FederationPeerClientOptions) {
@@ -228,6 +246,7 @@ export class FederationPeerClient {
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.branchTimeoutMs = options.branchTimeoutMs ?? 180_000;
     this.sessionTimeoutMs = options.sessionTimeoutMs ?? 60_000;
+    this.now = options.now ?? (() => Date.now());
   }
 
   private async request(path: string, init: RequestInit, timeoutMs: number): Promise<Response> {
@@ -394,16 +413,40 @@ export class FederationPeerClient {
     return boardId;
   }
 
+  /**
+   * Peer-side readiness wait for the remaining budget, leaving HTTP headroom,
+   * clamped to what the peer's `waitTimeoutMs` accepts. Null when too little
+   * budget is left for a meaningful wait.
+   */
+  private readyWaitMs(remainingMs: number): number | null {
+    const wait = Math.min(
+      MAX_BRANCH_FILESYSTEM_READY_WAIT_TIMEOUT_MS,
+      remainingMs - READY_WAIT_HTTP_SLACK_MS
+    );
+    return wait >= MIN_BRANCH_FILESYSTEM_READY_WAIT_TIMEOUT_MS ? wait : null;
+  }
+
+  /**
+   * Creates the branch and waits for its filesystem within `branchTimeoutMs`.
+   * A peer-side wait that times out (big clones outlast one wait) is followed
+   * by `agor_branches_wait_for_ready` polls until ready or the budget is spent;
+   * terminal outcomes (failed/unavailable) fail immediately.
+   */
   async createBranch(input: {
     repoId: string;
     boardId: string;
     branchName: string;
     sourceBranch?: string;
   }): Promise<{ branch_id: string }> {
-    const result = await this.callTool<{
-      branch_id?: string;
-      _readiness?: { outcome?: string; error?: string; message?: string };
-    }>(
+    const deadline = this.now() + this.branchTimeoutMs;
+    const createWaitMs = this.readyWaitMs(this.branchTimeoutMs);
+    const toBranchFailed = (error: unknown): never => {
+      if (error instanceof FederationPeerError && error.code === 'remote_error') {
+        throw new FederationPeerError('branch_failed', error.message);
+      }
+      throw error;
+    };
+    const result = await this.callTool<{ branch_id?: string; _readiness?: BranchReadiness }>(
       'agor_branches_create',
       {
         repoId: input.repoId,
@@ -411,25 +454,35 @@ export class FederationPeerClient {
         branchName: input.branchName,
         ...(input.sourceBranch ? { sourceBranch: input.sourceBranch } : {}),
         waitForReady: true,
+        ...(createWaitMs !== null ? { waitTimeoutMs: createWaitMs } : {}),
       },
       this.branchTimeoutMs
-    ).catch((error: unknown) => {
-      if (error instanceof FederationPeerError && error.code === 'remote_error') {
-        throw new FederationPeerError('branch_failed', error.message);
-      }
-      throw error;
-    });
-    if (!result.branch_id) {
+    ).catch(toBranchFailed);
+    const branchId = result.branch_id;
+    if (!branchId) {
       throw new FederationPeerError('bad_response', 'Peer branch create returned no branch_id');
     }
-    const outcome = result._readiness?.outcome;
+
+    let outcome = result._readiness?.outcome;
+    for (let poll = 0; outcome === 'timeout' && poll < MAX_READY_POLLS; poll++) {
+      const remainingMs = deadline - this.now();
+      const waitMs = this.readyWaitMs(remainingMs);
+      if (waitMs === null) break;
+      const waited = await this.callTool<{ _readiness?: BranchReadiness }>(
+        'agor_branches_wait_for_ready',
+        { branchId, waitTimeoutMs: waitMs },
+        waitMs + READY_WAIT_HTTP_SLACK_MS
+      ).catch(toBranchFailed);
+      outcome = waited._readiness?.outcome;
+    }
+
     if (outcome && outcome !== 'ready') {
       throw new FederationPeerError(
         'branch_failed',
-        `Peer branch ${result.branch_id} is not ready (${sanitizeRemoteDetail(outcome)})`
+        `Peer branch ${branchId} is not ready (${sanitizeRemoteDetail(outcome)})`
       );
     }
-    return { branch_id: result.branch_id };
+    return { branch_id: branchId };
   }
 
   async createSession(input: {
