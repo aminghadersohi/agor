@@ -674,6 +674,17 @@ export class CodexPromptService {
       );
     }
     const shared = path.join(repo.local_path, '.git');
+    // The fallback grant itself must never follow a redirect out of the repo.
+    const metadata = await fs.lstat(shared).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    if (metadata?.isSymbolicLink()) {
+      throw new Error(
+        `Cannot grant Codex access to symlinked repository .git for branch ${branch.branch_id}`
+      );
+    }
+
     // Codex 0.177.4 protects the linked index even under a writable shared
     // root. Git may suffix the directory name, so match its reverse link.
     const gitDir = await this.findWorktreeGitDir(repo.local_path, branch.path);

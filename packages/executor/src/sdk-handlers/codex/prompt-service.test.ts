@@ -1183,6 +1183,18 @@ describe('CodexPromptService - Git writable roots', () => {
     }).toEqual({ indexLock: true, objectWrite: true, refLock: true });
   });
 
+  it('rejects a shared .git redirected to another tenant even on fallback', async () => {
+    const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agor-codex-redirect-'));
+    try {
+      await fs.symlink(otherRepoBranchPath, path.join(repoRoot, '.git'), 'dir');
+      await expect(
+        captureConfig({ permissionMode: 'allow-all', storageMode: 'worktree', repoRoot })
+      ).rejects.toThrow('symlinked repository .git');
+    } finally {
+      await fs.rm(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it.each(['topic', 'topic1', 'missing', 'entry symlink', 'parent symlink', 'backlink symlink'])(
     'selects only a safe worktree gitdir by reverse link: %s',
     async (scenario) => {
@@ -2148,6 +2160,7 @@ describe('CodexPromptService - event_msg terminal handling (issue #1749)', () =>
     mockBranchesRepo.findById.mockResolvedValue({
       branch_id: 'branch-1',
       path: process.cwd(),
+      storage_mode: 'clone',
     });
 
     return service;
