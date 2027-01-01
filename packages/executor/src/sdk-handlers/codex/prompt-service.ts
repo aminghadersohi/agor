@@ -646,7 +646,7 @@ export class CodexPromptService {
   }
 
   /**
-   * Resolve the narrow Git metadata root that workspace-write must be allowed
+   * Resolve the narrow Git metadata roots that workspace-write must be allowed
    * to mutate. Codex intentionally excludes `.git` from the workspace itself,
    * so without this override all Git metadata writes fail: index locks, object
    * writes, ref locks/updates, fetches, and commits.
@@ -657,9 +657,9 @@ export class CodexPromptService {
    * repo record rather than trusting the worktree's on-disk `gitdir:` pointer
    * to choose an external writable path.
    */
-  private async resolveGitWritableRoot(branch: Branch): Promise<string> {
+  private async resolveGitWritableRoots(branch: Branch): Promise<string[]> {
     if (branch.storage_mode === 'clone') {
-      return path.join(branch.path, '.git');
+      return [path.join(branch.path, '.git')];
     }
 
     if (!this.reposRepo) {
@@ -673,7 +673,45 @@ export class CodexPromptService {
         `Cannot configure Codex workspace-write Git metadata access for worktree branch ${branch.branch_id}: repository ${branch.repo_id} is unavailable`
       );
     }
-    return path.join(repo.local_path, '.git');
+    const shared = path.join(repo.local_path, '.git');
+    // Codex 0.177.4 protects the linked index even under a writable shared
+    // root. Git may suffix the directory name, so match its reverse link.
+    const gitDir = await this.findWorktreeGitDir(repo.local_path, branch.path);
+    if (gitDir) return [shared, gitDir];
+
+    console.warn(
+      `[Codex] No safe matching Git worktree entry for branch ${branch.branch_id}; granting only shared .git access. Commits may fail.`
+    );
+    return [shared];
+  }
+
+  private async findWorktreeGitDir(
+    repoPath: string,
+    branchPath: string
+  ): Promise<string | undefined> {
+    try {
+      const worktrees = path.join(await fs.realpath(repoPath), '.git', 'worktrees');
+      // Reject redirects at .git or worktrees as well as individual entries.
+      if ((await fs.realpath(worktrees)) !== worktrees) return undefined;
+
+      const expected = path.resolve(branchPath, '.git');
+      for (const entry of await fs.readdir(worktrees, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(worktrees, entry.name);
+        const backlink = path.join(candidate, 'gitdir');
+        try {
+          if ((await fs.realpath(candidate)) !== candidate) continue;
+          if (!(await fs.lstat(backlink)).isFile()) continue;
+          const target = (await fs.readFile(backlink, 'utf8')).trimEnd();
+          if (target && path.resolve(candidate, target) === expected) return candidate;
+        } catch {
+          // A stale or unreadable sibling must not mask a later match.
+        }
+      }
+    } catch {
+      // Missing or inaccessible metadata: the caller warns and keeps the shared root.
+    }
+    return undefined;
   }
 
   /**
@@ -1235,8 +1273,8 @@ export class CodexPromptService {
     if (!branch) {
       throw new Error(`Branch ${session.branch_id} not found for session ${sessionId}`);
     }
-    const gitWritableRoot =
-      sandboxMode === 'workspace-write' ? await this.resolveGitWritableRoot(branch) : undefined;
+    const gitWritableRoots =
+      sandboxMode === 'workspace-write' ? await this.resolveGitWritableRoots(branch) : undefined;
 
     // Write per-session Agor instructions file (single .md, not a directory).
     // CODEX_HOME is intentionally NOT overridden — Codex CLI uses the
@@ -1274,8 +1312,8 @@ export class CodexPromptService {
       // continue after an internal answer without completing the SDK turn.
       features: { goals: false },
       model_instructions_file: instructionsFile,
-      ...(gitWritableRoot
-        ? { sandbox_workspace_write: { writable_roots: [gitWritableRoot] } }
+      ...(gitWritableRoots
+        ? { sandbox_workspace_write: { writable_roots: gitWritableRoots } }
         : {}),
       ...(Object.keys(mcpServersConfig).length > 0 ? { mcp_servers: mcpServersConfig } : {}),
       // Codex Apps (for example the GitHub connector supplied by a plugin)
