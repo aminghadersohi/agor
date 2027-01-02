@@ -14,9 +14,10 @@ import {
  * Outbound client for one federation peer: another Agor daemon on the LAN.
  *
  * Everything goes through surfaces the peer already exposes to an `agor_sk_`
- * personal API key: `GET /health`, `GET /federation/capacity`, and MCP
- * `tools/call` on `POST /mcp` (stateless; no session handshake). The key is
- * sent as a bearer header and never appears in errors, logs, or results.
+ * personal API key: `GET /federation/capacity` and MCP `tools/call` on
+ * `POST /mcp` (stateless; no session handshake). The key is sent as a bearer
+ * header, only to an address the {@link FederationAddressSource} has verified,
+ * and never appears in errors, logs, or results.
  */
 
 export class FederationPeerError extends Error {
@@ -29,10 +30,50 @@ export class FederationPeerError extends Error {
   }
 }
 
+/** The request never reached the peer: no connection was established. */
+class FederationConnectionError extends FederationPeerError {}
+
+const CONNECTION_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'EHOSTDOWN',
+  'ENETUNREACH',
+  'ENETDOWN',
+  'EADDRNOTAVAIL',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+/**
+ * True only for failures to connect (refused, unreachable, DNS, connect
+ * timeout). A reset, a refused redirect, or an overall request timeout may
+ * happen after the peer received the request, so they do not count.
+ */
+export function isConnectionFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // Node reports one error per address family when it tried several.
+  if (error instanceof AggregateError && error.errors.length > 0) {
+    return error.errors.every(isConnectionFailure);
+  }
+  const { code, syscall } = error as NodeJS.ErrnoException;
+  if (code && CONNECTION_ERROR_CODES.has(code)) return syscall !== 'read' && syscall !== 'write';
+  return error.cause !== undefined && isConnectionFailure(error.cause);
+}
+
+/** Supplies the peer address for each call. See `FederationAddressBook`. */
+export interface FederationAddressSource {
+  /** A verified address; `fresh` re-checks it immediately before the call. */
+  resolve(options?: { fresh?: boolean }): Promise<string>;
+  /** Reports that a call to `address` failed without an HTTP response. */
+  connectionFailed(address: string): void;
+}
+
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export interface FederationPeerClientOptions {
-  baseUrl: string;
+  addresses: FederationAddressSource;
   apiKey: string;
   fetch?: FetchLike;
   /** Probe/poll timeout. Branch creation uses {@link branchTimeoutMs}. */
@@ -50,6 +91,7 @@ export interface FederationPeerClientOptions {
 
 /** Headroom between the peer-side readiness wait and our HTTP deadline. */
 const READY_WAIT_HTTP_SLACK_MS = 10_000;
+const MAX_BRANCH_NAMES = 20;
 /** Hard cap on follow-up readiness polls, in case a peer returns early. */
 const MAX_READY_POLLS = 50;
 
@@ -235,6 +277,15 @@ function parseJsonRpcBody(contentType: string | null, body: string): unknown {
   }
 }
 
+/** Peer tools safe to repeat on another address. Any other tool is sent at most once. */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'agor_repos_list',
+  'agor_boards_list',
+  'agor_branches_get',
+  'agor_branches_wait_for_ready',
+  'agor_tasks_get',
+]);
+
 const REMOTE_TASK_STATUSES: ReadonlySet<string> = new Set([
   'queued',
   'created',
@@ -256,7 +307,7 @@ export function toLinkStatus(remoteTaskStatus: unknown): FederationLinkStatus {
 }
 
 export class FederationPeerClient {
-  readonly baseUrl: string;
+  private readonly addresses: FederationAddressSource;
   private readonly apiKey: string;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
@@ -266,7 +317,7 @@ export class FederationPeerClient {
   private rpcId = 0;
 
   constructor(options: FederationPeerClientOptions) {
-    this.baseUrl = normalizePeerBaseUrl(options.baseUrl);
+    this.addresses = options.addresses;
     this.apiKey = options.apiKey;
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 10_000;
@@ -275,10 +326,37 @@ export class FederationPeerClient {
     this.now = options.now ?? (() => Date.now());
   }
 
-  private async request(path: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  /**
+   * Sends one request to the peer's current address. A read that could not
+   * connect is retried once if probing finds a different address; anything else
+   * is sent at most once, to an address probed immediately beforehand.
+   */
+  private async request(
+    path: string,
+    init: RequestInit,
+    timeoutMs: number,
+    readOnly: boolean
+  ): Promise<Response> {
+    const address = await this.addresses.resolve({ fresh: !readOnly });
+    try {
+      return await this.send(address, path, init, timeoutMs);
+    } catch (error) {
+      if (!readOnly || !(error instanceof FederationConnectionError)) throw error;
+      const next = await this.addresses.resolve();
+      if (next === address) throw error;
+      return this.send(next, path, init, timeoutMs);
+    }
+  }
+
+  private async send(
+    address: string,
+    path: string,
+    init: RequestInit,
+    timeoutMs: number
+  ): Promise<Response> {
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      response = await this.fetchImpl(`${address}${path}`, {
         ...init,
         headers: {
           ...(init.headers as Record<string, string> | undefined),
@@ -287,9 +365,16 @@ export class FederationPeerClient {
         // A redirect could carry the bearer key to another origin or downgrade
         // to plain http; a peer that redirects is misconfigured.
         redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: init.signal
+          ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+          : AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
+      // Whatever the cause, check the address again before the next call.
+      this.addresses.connectionFailed(address);
+      if (isConnectionFailure(error)) {
+        throw new FederationConnectionError('unreachable', 'Peer is unreachable');
+      }
       const timedOut = error instanceof Error && error.name === 'TimeoutError';
       throw new FederationPeerError(
         'unreachable',
@@ -309,7 +394,8 @@ export class FederationPeerClient {
     const response = await this.request(
       path,
       { method: 'GET', headers: { Accept: 'application/json' } },
-      this.timeoutMs
+      this.timeoutMs,
+      true
     );
     if (!response.ok) {
       throw new FederationPeerError(
@@ -323,17 +409,6 @@ export class FederationPeerClient {
     } catch {
       throw new FederationPeerError('bad_response', `Peer ${path} returned non-JSON`);
     }
-  }
-
-  async health(): Promise<{ status?: string; version?: string }> {
-    const body = (await this.getJson('/health')) as Record<string, unknown>;
-    if (!body || typeof body !== 'object' || body.service !== 'agor-daemon') {
-      throw new FederationPeerError('bad_response', 'Peer /health is not an Agor daemon');
-    }
-    return {
-      status: typeof body.status === 'string' ? body.status : undefined,
-      version: typeof body.version === 'string' ? body.version : undefined,
-    };
   }
 
   async capacity(): Promise<FederationCapacity> {
@@ -351,13 +426,15 @@ export class FederationPeerClient {
   async callTool<T = Record<string, unknown>>(
     name: string,
     args: Record<string, unknown>,
-    timeoutMs = this.timeoutMs
+    timeoutMs = this.timeoutMs,
+    signal?: AbortSignal
   ): Promise<T> {
     this.rpcId += 1;
     const response = await this.request(
       '/mcp',
       {
         method: 'POST',
+        signal,
         headers: {
           Accept: 'application/json, text/event-stream',
           'Content-Type': 'application/json',
@@ -369,7 +446,8 @@ export class FederationPeerClient {
           params: { name, arguments: args },
         }),
       },
-      timeoutMs
+      timeoutMs,
+      READ_ONLY_TOOLS.has(name)
     );
     const text = await readBoundedText(response);
     if (!response.ok && !text) {
@@ -465,25 +543,47 @@ export class FederationPeerClient {
     sourceBranch?: string;
   }): Promise<{ branch_id: string }> {
     const deadline = this.now() + this.branchTimeoutMs;
-    const createWaitMs = this.readyWaitMs(this.branchTimeoutMs);
+    const signal = AbortSignal.timeout(this.branchTimeoutMs);
     const toBranchFailed = (error: unknown): never => {
       if (error instanceof FederationPeerError && error.code === 'remote_error') {
         throw new FederationPeerError('branch_failed', error.message);
       }
       throw error;
     };
-    const result = await this.callTool<{ branch_id?: string; _readiness?: BranchReadiness }>(
-      'agor_branches_create',
-      {
-        repoId: input.repoId,
-        boardId: input.boardId,
-        branchName: input.branchName,
-        ...(input.sourceBranch ? { sourceBranch: input.sourceBranch } : {}),
-        waitForReady: true,
-        ...(createWaitMs !== null ? { waitTimeoutMs: createWaitMs } : {}),
-      },
-      this.branchTimeoutMs
-    ).catch(toBranchFailed);
+    type Created = { branch_id?: string; _readiness?: BranchReadiness };
+    const create = async (attempt: number, remainingMs: number): Promise<Created> => {
+      const branchName = attempt === 1 ? input.branchName : `${input.branchName}-${attempt}`;
+      const waitMs = this.readyWaitMs(remainingMs);
+      try {
+        return await this.callTool<Created>(
+          'agor_branches_create',
+          {
+            ...input,
+            branchName,
+            // The peer defaults to suffixing LIVE names, which could duplicate a dispatch.
+            autoSuffix: false,
+            waitForReady: true,
+            ...(waitMs !== null ? { waitTimeoutMs: waitMs } : {}),
+          },
+          remainingMs,
+          signal
+        );
+      } catch (error) {
+        // Only this pre-creation rejection proves we can safely issue another create.
+        const conflict = `agor_branches_create: An archived branch named '${branchName}' still owns this workspace path. Unarchive it instead of creating a new branch.`;
+        if (
+          attempt < MAX_BRANCH_NAMES &&
+          error instanceof FederationPeerError &&
+          error.code === 'remote_error' &&
+          error.message === conflict
+        ) {
+          const left = deadline - this.now();
+          if (left > 0) return create(attempt + 1, left);
+        }
+        return toBranchFailed(error);
+      }
+    };
+    const result = await create(1, this.branchTimeoutMs);
     const branchId = result.branch_id;
     if (!branchId) {
       throw new FederationPeerError('bad_response', 'Peer branch create returned no branch_id');
@@ -497,7 +597,8 @@ export class FederationPeerClient {
       const waited = await this.callTool<{ _readiness?: BranchReadiness }>(
         'agor_branches_wait_for_ready',
         { branchId, waitTimeoutMs: waitMs },
-        waitMs + READY_WAIT_HTTP_SLACK_MS
+        waitMs + READY_WAIT_HTTP_SLACK_MS,
+        signal
       ).catch(toBranchFailed);
       outcome = waited._readiness?.outcome;
     }

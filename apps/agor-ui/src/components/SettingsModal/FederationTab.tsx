@@ -1,8 +1,10 @@
 import type { AgorClient, FederationPeer, FederationPeerCreate, User } from '@agor-live/client';
-import { hasMinimumRole, ROLES, shortId } from '@agor-live/client';
+import { hasMinimumRole, MAX_FEDERATION_ALTERNATE_URLS, ROLES, shortId } from '@agor-live/client';
 import {
   DeleteOutlined,
+  EditOutlined,
   ExportOutlined,
+  MinusCircleOutlined,
   PlusOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
@@ -66,13 +68,41 @@ function PeerStatus({ peer }: { peer: FederationPeer }) {
   );
 }
 
-function AddPeerModal({
+/** Every configured address, which one is in use, and how each did in the last test. */
+function PeerAddresses({ peer }: { peer: FederationPeer }) {
+  const tested = new Map(
+    (peer.last_status?.addresses ?? []).map((result) => [result.base_url, result] as const)
+  );
+  return (
+    <>
+      {[peer.base_url, ...peer.alternate_base_urls].map((address) => {
+        const result = tested.get(address);
+        return (
+          <Flex key={address} gap={4} align="center" wrap>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {address}
+            </Typography.Text>
+            {address === peer.active_base_url && <Tag color="processing">In use</Tag>}
+            {result && (
+              <Tag color={result.ok ? 'success' : 'error'} title={result.error}>
+                {result.ok ? 'OK' : (result.error ?? result.error_code ?? 'Failed')}
+              </Tag>
+            )}
+          </Flex>
+        );
+      })}
+    </>
+  );
+}
+
+/** Adds a peer, or edits `peer` when given. A blank key keeps the stored one. */
+function PeerModal({
   client,
-  open,
+  peer,
   onClose,
 }: {
   client: AgorClient;
-  open: boolean;
+  peer: FederationPeer | null;
   onClose: () => void;
 }) {
   const [form] = Form.useForm<FederationPeerCreate>();
@@ -83,17 +113,23 @@ function AddPeerModal({
     const values = await form.validateFields();
     setSaving(true);
     setError(null);
+    const { api_key, ...rest } = values;
+    const fields = {
+      ...rest,
+      alternate_base_urls: (values.alternate_base_urls ?? []).filter(Boolean),
+      ui_url: values.ui_url || null,
+      remote_board_id: values.remote_board_id || null,
+    };
     try {
-      const peer = await client.service('federation-peers').create({
-        ...values,
-        ui_url: values.ui_url || null,
-        remote_board_id: values.remote_board_id || null,
-      });
-      showSuccess(`Added peer ${peer.name}`);
+      const saved = peer
+        ? await client
+            .service('federation-peers')
+            .patch(peer.peer_id, { ...fields, ...(api_key ? { api_key } : {}) })
+        : await client.service('federation-peers').create({ ...fields, api_key });
+      showSuccess(peer ? `Saved peer ${saved.name}` : `Added peer ${saved.name}`);
       // Probe straight away so the table shows reachability and capacity.
-      await client.service(`federation-peers/${peer.peer_id}/test`).create({});
+      if (saved.enabled) await client.service(`federation-peers/${saved.peer_id}/test`).create({});
       await refreshFederation(client);
-      form.resetFields();
       onClose();
     } catch (saveError) {
       setError(errorMessage(saveError));
@@ -103,16 +139,29 @@ function AddPeerModal({
   };
   return (
     <Modal
-      title="Add federation peer"
-      open={open}
+      title={peer ? `Edit ${peer.name}` : 'Add federation peer'}
+      open
       onOk={() => void save()}
       onCancel={onClose}
-      okText="Add and test"
+      okText={peer ? 'Save and test' : 'Add and test'}
       okButtonProps={{ loading: saving }}
-      destroyOnHidden
     >
       {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} />}
-      <Form form={form} layout="vertical">
+      <Form
+        form={form}
+        layout="vertical"
+        initialValues={
+          peer
+            ? {
+                name: peer.name,
+                base_url: peer.base_url,
+                alternate_base_urls: peer.alternate_base_urls,
+                ui_url: peer.ui_url,
+                remote_board_id: peer.remote_board_id,
+              }
+            : undefined
+        }
+      >
         <Form.Item name="name" label="Name" rules={[{ required: true, message: 'Name the peer' }]}>
           <Input placeholder="macbook" style={FIELD_WIDTHS.short} />
         </Form.Item>
@@ -125,17 +174,58 @@ function AddPeerModal({
           <Input placeholder="http://macbook.local:3030" />
         </Form.Item>
         <Form.Item
+          label="Alternate daemon URLs (optional)"
+          extra="Other addresses of the same daemon, such as its VPN address. Tried in order when the daemon URL does not answer. The API key is sent to whichever one is in use."
+        >
+          <Form.List name="alternate_base_urls">
+            {(fields, { add, remove }) => (
+              <Flex vertical gap="small">
+                {fields.map((field, index) => (
+                  <Flex key={field.key} gap="small">
+                    <Form.Item name={field.name} noStyle>
+                      <Input
+                        placeholder="http://macbook.vpn.example:3030"
+                        aria-label={`Alternate URL ${index + 1}`}
+                      />
+                    </Form.Item>
+                    <Button
+                      type="text"
+                      icon={<MinusCircleOutlined />}
+                      aria-label={`Remove alternate URL ${index + 1}`}
+                      onClick={() => remove(field.name)}
+                    />
+                  </Flex>
+                ))}
+                {fields.length < MAX_FEDERATION_ALTERNATE_URLS && (
+                  <Button
+                    type="dashed"
+                    icon={<PlusOutlined />}
+                    onClick={() => add('')}
+                    style={FIELD_WIDTHS.short}
+                  >
+                    Add address
+                  </Button>
+                )}
+              </Flex>
+            )}
+          </Form.List>
+        </Form.Item>
+        <Form.Item
           name="api_key"
           label="API key"
-          extra="An admin's personal API key (agor_sk_…) created on the peer. Stored encrypted; never shown again."
-          rules={[{ required: true, message: 'Paste an agor_sk_ key from the peer' }]}
+          extra={
+            peer
+              ? 'Leave blank to keep the stored key.'
+              : "An admin's personal API key (agor_sk_…) created on the peer. Stored encrypted; never shown again."
+          }
+          rules={[{ required: !peer, message: 'Paste an agor_sk_ key from the peer' }]}
         >
           <Input.Password autoComplete="off" style={FIELD_WIDTHS.short} />
         </Form.Item>
         <Form.Item
           name="ui_url"
           label="UI URL (optional)"
-          extra="Where remote session links should open, if it differs from the daemon URL."
+          extra="Where remote session links should open, if it differs from the daemon URL. Alternate addresses reuse its scheme and port."
         >
           <Input placeholder="http://macbook.local:5173" />
         </Form.Item>
@@ -155,7 +245,7 @@ function AddPeerModal({
 export function FederationTab({ client, currentUser }: FederationTabProps) {
   const isAdmin = hasMinimumRole(currentUser?.role, ROLES.ADMIN);
   const { available, peers, links } = useFederation(client, isAdmin);
-  const [adding, setAdding] = useState(false);
+  const [editor, setEditor] = useState<{ peer: FederationPeer | null } | null>(null);
   const [busyPeer, setBusyPeer] = useState<string | null>(null);
   const { showError, showSuccess } = useThemedMessage();
   const peerNames = useMemo(
@@ -197,7 +287,7 @@ export function FederationTab({ client, currentUser }: FederationTabProps) {
       <Card
         title="Peers"
         extra={
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setAdding(true)}>
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => setEditor({ peer: null })}>
             Add peer
           </Button>
         }
@@ -216,10 +306,12 @@ export function FederationTab({ client, currentUser }: FederationTabProps) {
               render: (_, peer) => (
                 <Space direction="vertical" size={0}>
                   <Typography.Text strong>{peer.name}</Typography.Text>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {peer.base_url}
-                    {peer.api_key_hint ? ` · key …${peer.api_key_hint}` : ''}
-                  </Typography.Text>
+                  <PeerAddresses peer={peer} />
+                  {peer.api_key_hint && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      key …{peer.api_key_hint}
+                    </Typography.Text>
+                  )}
                 </Space>
               ),
             },
@@ -265,6 +357,12 @@ export function FederationTab({ client, currentUser }: FederationTabProps) {
                   >
                     Test
                   </Button>
+                  <Button
+                    size="small"
+                    icon={<EditOutlined />}
+                    aria-label={`Edit ${peer.name}`}
+                    onClick={() => setEditor({ peer })}
+                  />
                   <Popconfirm
                     title={`Remove ${peer.name}?`}
                     description="Remote sessions keep running on the peer; local links are removed."
@@ -355,7 +453,7 @@ export function FederationTab({ client, currentUser }: FederationTabProps) {
           ]}
         />
       </Card>
-      <AddPeerModal client={client} open={adding} onClose={() => setAdding(false)} />
+      {editor && <PeerModal client={client} peer={editor.peer} onClose={() => setEditor(null)} />}
     </Flex>
   );
 }

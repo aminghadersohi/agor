@@ -22,6 +22,7 @@ import type { AuthenticatedParams, Branch, Repo, UserID } from '@agor/core/types
 import { describe, expect, vi } from 'vitest';
 import type { Database } from '../../../../packages/core/src/db/client';
 import { dbTest } from '../../../../packages/core/src/db/test-helpers';
+import { FederationAddressBook } from './address-book';
 import {
   decideArchiveResult,
   decideCleanup,
@@ -37,7 +38,7 @@ import {
   type RemoteBranchSnapshot,
   type RemoteTaskSnapshot,
 } from './peer-client';
-import { FederationService, parseDispatchRequest, parsePeerInput } from './service';
+import { FederationService, parseDispatchRequest, parsePeerInput, peerUiBase } from './service';
 
 const TENANT = 'default';
 const KEY = 'agor_sk_federation_test_key_0123456789';
@@ -45,7 +46,6 @@ const REMOTE_SESSION_ID = '01a2c564-9849-7607-9813-5753ac2de78c';
 
 type FakeClient = Pick<
   FederationPeerClient,
-  | 'health'
   | 'capacity'
   | 'findRepoByRemoteUrl'
   | 'resolveBoardId'
@@ -73,7 +73,6 @@ const CLEAN_TASK: RemoteTaskSnapshot = {
 
 function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
   return {
-    health: vi.fn(async () => ({ status: 'ok' })),
     capacity: vi.fn(async () => ({
       hostname: 'peer',
       platform: 'darwin',
@@ -102,8 +101,16 @@ function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
 async function fixture(
   raw: Database,
   client: FakeClient = fakeClient(),
-  options: { outboundAllowed?: boolean } = {}
+  options: { outboundAllowed?: boolean; down?: Set<string> } = {}
 ) {
+  const { down = new Set<string>(), ...serviceOptions } = options;
+  // Answers /health for every address except those in `down`.
+  const addressBook = new FederationAddressBook({
+    fetch: async (url) => {
+      if (down.has(new URL(url).origin)) throw new TypeError('fetch failed');
+      return Response.json({ service: 'agor-daemon' });
+    },
+  });
   const db = createTenantScopedDatabaseProxy(raw);
   const scoped = <T>(fn: (unit: Database) => Promise<T>) =>
     runWithTenantDatabaseScope(db, TENANT, fn);
@@ -137,6 +144,7 @@ async function fixture(
   const service = new FederationService({
     db,
     clientFactory,
+    addressBook,
     powerAdmission: () => ({
       held: false,
       state: 'normal' as never,
@@ -151,7 +159,7 @@ async function fixture(
       getRepo: async () => seed.repo as unknown as Repo,
     },
     now: () => new Date('2026-12-30T12:00:00Z'),
-    ...options,
+    ...serviceOptions,
   });
   const params = {
     user: { user_id: seed.user.user_id as UserID, role: 'admin' },
@@ -165,7 +173,19 @@ async function fixture(
         params
       )
     );
-  return { db, scoped, seed, service, params, run, addPeer, client, clientFactory };
+  return {
+    db,
+    scoped,
+    seed,
+    service,
+    params,
+    run,
+    addPeer,
+    client,
+    clientFactory,
+    addressBook,
+    down,
+  };
 }
 
 describe('peer input validation', () => {
@@ -185,6 +205,22 @@ describe('peer input validation', () => {
       enabled: false,
       ui_url: null,
     });
+  });
+
+  it('validates, normalizes and dedupes alternate addresses in order', () => {
+    const parse = (alternate_base_urls: unknown) =>
+      parsePeerInput({ alternate_base_urls }, 'patch').alternate_base_urls;
+    expect(
+      parse(['http://B.example:3030/', 'http://a.example:3030', '', 'http://b.example:3030'])
+    ).toEqual(['http://b.example:3030', 'http://a.example:3030']);
+    expect(parse(null)).toEqual([]);
+    expect(parse(undefined)).toBeUndefined();
+    expect(() => parse('http://a.example')).toThrow(/array/);
+    expect(() => parse([1])).toThrow(/alternate_base_urls\[0\]/);
+    expect(() => parse(['http://a.example', 'http://u:p@b.example'])).toThrow(
+      /alternate_base_urls\[1\].*credentials/
+    );
+    expect(() => parse(['http://169.254.169.254'])).toThrow(/link-local/);
   });
 
   it('bounds dispatch input', () => {
@@ -257,13 +293,13 @@ describe('FederationService', () => {
     const ok = await f.run(() => f.service.testPeer(peer.peer_id));
     expect(ok).toMatchObject({ ok: true, capacity: { cpu_count: 8 } });
     expect(f.clientFactory).toHaveBeenCalledWith({
-      baseUrl: 'http://macbook.local:3030',
+      addresses: expect.anything(),
       apiKey: KEY,
     });
     const stored = await f.run(() => f.service.getPeer(peer.peer_id));
     expect(stored.last_seen_at).toBe('2026-12-30T12:00:00.000Z');
 
-    vi.mocked(client.health).mockRejectedValueOnce(
+    vi.mocked(client.capacity).mockRejectedValueOnce(
       new FederationPeerError('unauthorized', 'Peer rejected the API key')
     );
     const failed = await f.run(() => f.service.testPeer(peer.peer_id));
@@ -374,6 +410,92 @@ describe('FederationService', () => {
     expect(capacity.running_tasks).toBe(1);
     expect(capacity.cpu_count).toBeGreaterThan(0);
     expect(capacity.power).toEqual({ held: false, state: 'normal', reason: 'none' });
+  });
+});
+
+describe('alternate peer addresses', () => {
+  const PRIMARY = 'http://home.example:3030';
+  const ALTERNATE = 'http://vpn.example:3030';
+  const TWO = { base_url: PRIMARY, alternate_base_urls: [ALTERNATE] };
+
+  dbTest('keeps peers without alternates on their single address', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    const peer = await f.addPeer();
+    expect(peer).toMatchObject({ alternate_base_urls: [], active_base_url: null });
+    await f.run(() => f.service.testPeer(peer.peer_id));
+    expect((await f.run(() => f.service.getPeer(peer.peer_id))).active_base_url).toBe(
+      peer.base_url
+    );
+  });
+
+  dbTest('stores alternates without the primary and enforces the cap', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    const peer = await f.addPeer({
+      base_url: PRIMARY,
+      alternate_base_urls: [`${PRIMARY}/`, ALTERNATE],
+    });
+    expect(peer.alternate_base_urls).toEqual([ALTERNATE]);
+    // Unrelated edits keep the list; promoting an alternate removes the duplicate.
+    const renamed = await f.run(() => f.service.patchPeer(peer.peer_id, { name: 'laptop' }));
+    expect(renamed.alternate_base_urls).toEqual([ALTERNATE]);
+    const promoted = await f.run(() => f.service.patchPeer(peer.peer_id, { base_url: ALTERNATE }));
+    expect(promoted).toMatchObject({ base_url: ALTERNATE, alternate_base_urls: [] });
+    const six = Array.from({ length: 6 }, (_, i) => `http://h${i}.example:3030`);
+    await expect(
+      f.run(() => f.service.patchPeer(peer.peer_id, { alternate_base_urls: six }))
+    ).rejects.toThrow(/at most 5/);
+  });
+
+  dbTest('test reports each address and which one is in use', async ({ db: raw }) => {
+    const f = await fixture(raw, fakeClient(), { down: new Set([PRIMARY]) });
+    const peer = await f.addPeer(TWO);
+    const status = await f.run(() => f.service.testPeer(peer.peer_id));
+    expect(status.ok).toBe(true);
+    expect(status.addresses).toEqual([
+      {
+        base_url: PRIMARY,
+        ok: false,
+        in_use: false,
+        error_code: 'unreachable',
+        error: 'Peer is unreachable',
+      },
+      { base_url: ALTERNATE, ok: true, in_use: true },
+    ]);
+    const [listed] = await f.run(() => f.service.listPeers());
+    expect(listed).toMatchObject({ active_base_url: ALTERNATE, last_status: status });
+    expect(JSON.stringify(listed)).not.toContain(KEY);
+  });
+
+  dbTest('session links follow the address in use', async ({ db: raw }) => {
+    const f = await fixture(raw);
+    const peer = await f.addPeer({ ...TWO, ui_url: 'http://home.example:5173' });
+    await f.run(() =>
+      f.service.dispatch(
+        { peer_id: peer.peer_id, branch_id: f.seed.branch.branch_id, prompt: 'go' },
+        f.params
+      )
+    );
+    const host = async () =>
+      new URL((await f.run(() => f.service.listLinks()))[0].remote_url).origin;
+    expect(await host()).toBe('http://home.example:5173');
+
+    // The poll loop notices the move with no other traffic to the peer.
+    f.down.add(PRIMARY);
+    await new FederationLinkPoller(f.db, {
+      tenantId: TENANT,
+      now: () => new Date('2026-12-30T11:00:00Z'),
+      addressBook: f.addressBook,
+      clientFactory: () => f.client as unknown as FederationPeerClient,
+    }).checkOnce();
+    expect(await host()).toBe('http://vpn.example:5173');
+  });
+
+  it('derives the UI address of an alternate from ui_url scheme and port', () => {
+    const peer = { base_url: PRIMARY, ui_url: 'https://home.example:8443/agor' };
+    expect(peerUiBase(peer, PRIMARY)).toBe('https://home.example:8443/agor');
+    expect(peerUiBase(peer, ALTERNATE)).toBe('https://vpn.example:8443/agor');
+    expect(peerUiBase(peer, 'http://[2001:db8::1]:3030')).toBe('https://[2001:db8::1]:8443/agor');
+    expect(peerUiBase({ base_url: PRIMARY, ui_url: null }, ALTERNATE)).toBe(ALTERNATE);
   });
 });
 

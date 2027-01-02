@@ -3,6 +3,7 @@ import {
   canonicalRepoIdentity,
   FederationPeerClient,
   FederationPeerError,
+  isConnectionFailure,
   MAX_PEER_RESPONSE_BYTES,
   normalizePeerBaseUrl,
   readBoundedText,
@@ -11,6 +12,12 @@ import {
 } from './peer-client';
 
 const KEY = 'agor_sk_peerkey_ABCDEFGHIJKLMNOP';
+
+/** An address source with no probing, so these tests see only the calls themselves. */
+const fixedAddress = (url: string) => ({
+  resolve: async () => url,
+  connectionFailed: () => {},
+});
 
 function toolResponse(payload: unknown, options: { isError?: boolean; sse?: boolean } = {}) {
   const envelope = {
@@ -50,16 +57,13 @@ function fakePeer(
       return handler(body.params.arguments);
     }
     calls.push({ url, init });
-    if (url.endsWith('/health')) {
-      return Response.json({ service: 'agor-daemon', status: 'ok' });
-    }
     if (url.endsWith('/federation/capacity')) {
       return Response.json({ cpu_count: 8, running_tasks: 1, loadavg: [1, 1, 1] });
     }
     return new Response('not found', { status: 404 });
   });
   const client = new FederationPeerClient({
-    baseUrl: 'http://peer.local:3030/',
+    addresses: fixedAddress('http://peer.local:3030'),
     apiKey: KEY,
     fetch,
     ...clientOptions,
@@ -109,10 +113,9 @@ describe('FederationPeerClient', () => {
     const { client, calls } = fakePeer({
       agor_tasks_get: () => toolResponse({ status: 'running' }),
     });
-    await client.health();
     await client.capacity();
     await client.getTaskStatus('task-1');
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(2);
     for (const call of calls) {
       expect(call.url.startsWith('http://peer.local:3030/')).toBe(true);
       expect(call.url).not.toContain(KEY);
@@ -146,28 +149,19 @@ describe('FederationPeerClient', () => {
 
   it('maps 401/403 to unauthorized and network failure to unreachable', async () => {
     const unauthorized = new FederationPeerClient({
-      baseUrl: 'http://peer',
+      addresses: fixedAddress('http://peer'),
       apiKey: KEY,
       fetch: async () => new Response('no', { status: 401 }),
     });
     await expect(unauthorized.capacity()).rejects.toMatchObject({ code: 'unauthorized' });
     const down = new FederationPeerClient({
-      baseUrl: 'http://peer',
+      addresses: fixedAddress('http://peer'),
       apiKey: KEY,
       fetch: async () => {
         throw new TypeError('fetch failed');
       },
     });
-    await expect(down.health()).rejects.toMatchObject({ code: 'unreachable' });
-  });
-
-  it('rejects a /health that is not an Agor daemon', async () => {
-    const client = new FederationPeerClient({
-      baseUrl: 'http://peer',
-      apiKey: KEY,
-      fetch: async () => Response.json({ hello: 'world' }),
-    });
-    await expect(client.health()).rejects.toMatchObject({ code: 'bad_response' });
+    await expect(down.capacity()).rejects.toMatchObject({ code: 'unreachable' });
   });
 
   it('pages repos until the remote URL matches', async () => {
@@ -199,6 +193,55 @@ describe('FederationPeerClient', () => {
     expect(await client.findRepoByRemoteUrl('https://github.com/org/repo')).toBeNull();
   });
 
+  const dispatch = { repoId: 'r', boardId: 'b', branchName: 'work', sourceBranch: 'base' };
+  const archived = (name: unknown) =>
+    toolResponse(
+      `An archived branch named '${name}' still owns this workspace path. Unarchive it instead of creating a new branch.`,
+      { isError: true }
+    );
+
+  it('suffixes only archived peer names within the original budget', async () => {
+    let clock = 0;
+    const { client, calls } = fakePeer(
+      {
+        agor_branches_create: ({ branchName }) => {
+          clock += 10000;
+          return branchName === 'work-3' ? toolResponse({ branch_id: 'ok' }) : archived(branchName);
+        },
+      },
+      { now: () => clock }
+    );
+    expect(await client.createBranch(dispatch)).toEqual({ branch_id: 'ok' });
+    expect(calls.map((c) => c.args)).toEqual(
+      ['work', 'work-2', 'work-3'].map((branchName, i) => ({
+        ...dispatch,
+        branchName,
+        autoSuffix: false,
+        waitForReady: true,
+        waitTimeoutMs: 170000 - i * 10000,
+      }))
+    );
+  });
+
+  it.each(['live', 'wrong name', 'expired', 'limit'])(
+    'stops branch creation: %s',
+    async (reason) => {
+      let clock = 0;
+      const { client, calls } = fakePeer(
+        {
+          agor_branches_create: ({ branchName }) => {
+            if (reason === 'live') return toolResponse('Branch already exists', { isError: true });
+            if (reason === 'expired') clock = 180000;
+            return archived(reason === 'wrong name' ? 'other' : branchName);
+          },
+        },
+        { now: () => clock }
+      );
+      await expect(client.createBranch(dispatch)).rejects.toMatchObject({ code: 'branch_failed' });
+      expect(calls).toHaveLength(reason === 'limit' ? 20 : 1);
+    }
+  );
+
   it('creates a branch with waitForReady and fails when it is not ready', async () => {
     const ready = fakePeer({
       agor_branches_create: () =>
@@ -217,6 +260,7 @@ describe('FederationPeerClient', () => {
       boardId: 'board',
       branchName: 'feat',
       sourceBranch: 'feat',
+      autoSuffix: false,
       waitForReady: true,
       waitTimeoutMs: 170_000,
     });
@@ -439,5 +483,36 @@ describe('helpers', () => {
     await expect(readBoundedText(streamed, 32)).rejects.toThrow(/too large/);
     expect(await readBoundedText(new Response('ok'))).toBe('ok');
     expect(MAX_PEER_RESPONSE_BYTES).toBe(1024 * 1024);
+  });
+});
+
+describe('isConnectionFailure', () => {
+  const failed = (code: string, syscall?: string) =>
+    Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error(code), { code, syscall }),
+    });
+
+  it('accepts only failures to connect', () => {
+    expect(isConnectionFailure(failed('ECONNREFUSED', 'connect'))).toBe(true);
+    expect(isConnectionFailure(failed('EHOSTUNREACH', 'connect'))).toBe(true);
+    expect(isConnectionFailure(failed('ENOTFOUND', 'getaddrinfo'))).toBe(true);
+    expect(isConnectionFailure(failed('UND_ERR_CONNECT_TIMEOUT'))).toBe(true);
+    // The peer may already have the request in these cases.
+    expect(isConnectionFailure(failed('ETIMEDOUT', 'read'))).toBe(false);
+    expect(isConnectionFailure(failed('ECONNRESET', 'read'))).toBe(false);
+    expect(isConnectionFailure(failed('UND_ERR_SOCKET'))).toBe(false);
+    expect(
+      isConnectionFailure(new TypeError('x', { cause: new Error('unexpected redirect') }))
+    ).toBe(false);
+    expect(isConnectionFailure(new DOMException('slow', 'TimeoutError'))).toBe(false);
+  });
+
+  it('requires every address family to have failed to connect', () => {
+    const refused = Object.assign(new Error('a'), { code: 'ECONNREFUSED', syscall: 'connect' });
+    const reset = Object.assign(new Error('b'), { code: 'ECONNRESET', syscall: 'read' });
+    const wrap = (errors: Error[]) =>
+      new TypeError('fetch failed', { cause: new AggregateError(errors) });
+    expect(isConnectionFailure(wrap([refused, refused]))).toBe(true);
+    expect(isConnectionFailure(wrap([refused, reset]))).toBe(false);
   });
 });

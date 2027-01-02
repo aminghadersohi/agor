@@ -26,7 +26,7 @@ export function registerFederationTools(server: McpServer, ctx: McpContext): voi
     'agor_federation_peers_list',
     {
       description:
-        'List LAN federation peers (other Agor daemons this one can hand work to), with enabled state, last probe status and last observed capacity. Admin only. API keys are never returned.',
+        'List LAN federation peers (other Agor daemons this one can hand work to), with enabled state, primary and alternate addresses (base_url, alternate_base_urls), the address currently in use (active_base_url; null when none has answered yet), last probe status per address and last observed capacity. Admin only. API keys are never returned.',
       annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({}),
     },

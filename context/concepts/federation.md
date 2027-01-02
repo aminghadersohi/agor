@@ -13,8 +13,10 @@ and no inbound connections: the origin daemon only ever calls out to the peer.
 | ---------------- | ------------------------------------------------------------- |
 | Tables (9037)    | `federation_peers`, `federation_session_links`                |
 | Cleanup (9038)   | `terminal_at`, `cleanup_*`, `cleaned_at` on links             |
+| Addresses (9039) | `alternate_base_urls` on peers                                |
 | Repository       | `packages/core/src/db/repositories/federation.ts`             |
 | Peer client      | `apps/agor-daemon/src/federation/peer-client.ts`              |
+| Address book     | `apps/agor-daemon/src/federation/address-book.ts`             |
 | Service + routes | `apps/agor-daemon/src/federation/{service,routes}.ts`         |
 | Status poller    | `apps/agor-daemon/src/federation/link-poller.ts`              |
 | Peer idle sweep  | `apps/agor-daemon/src/federation/received-sweep.ts`           |
@@ -26,7 +28,9 @@ and no inbound connections: the origin daemon only ever calls out to the peer.
 The peer is called only through surfaces it already exposes to an `agor_sk_` personal API key
 (sent as `Authorization: Bearer`):
 
-- `GET /health` (must report `service: agor-daemon`) and `GET /federation/capacity` (Test).
+- `GET /health` **without the key**: must report `service: agor-daemon` before anything else is
+  sent to that address (see Peer addresses).
+- `GET /federation/capacity` (Test, `agor_federation_capacity`).
 - `POST /mcp` stateless JSON-RPC `tools/call` (JSON or event-stream reply) for
   `agor_repos_list`, `agor_boards_list`, `agor_branches_create` (`waitForReady: true`),
   `agor_branches_update` (dispatch marker), `agor_sessions_create`, `agor_tasks_get`,
@@ -34,14 +38,59 @@ The peer is called only through surfaces it already exposes to an `agor_sk_` per
 
 Dispatch: match the local repo on the peer by canonical remote identity (`host/owner/repo`,
 case-insensitive, so ssh and https forms match); if absent, fail with `repo_not_found` (never
-clone). Create a branch named after the local branch (auto-suffixed) from the local branch's git
-ref (or `source_branch`) on the peer's configured board, or its first board. Start a Session with
-the prompt, then write one local link row. The ref must exist on the shared remote.
+clone). Create a branch named after the local branch from the local branch's git
+ref (or `source_branch`) on the peer's configured board, or its first board.
+Only an explicit archived-path conflict for the requested name permits another create with a
+different name (`-2` through `-20`, sharing the original deadline and source ref). Disable peer
+auto-suffixing: a live name must stop dispatch. Start a Session with the prompt, then write one local link row. The ref must exist on the shared remote.
 
 Status: the poller (every 30s, polling only) calls `agor_tasks_get` for each due link and mirrors
 the remote Task status. Terminal states (`completed`, `failed`, `stopped`, `timed_out`) stop status
 polling, record `terminal_at`, and schedule cleanup; an unreachable or disabled peer sets
 `unreachable` and backs off to 2 minutes; non-terminal links stop polling after 7 days regardless.
+
+## Peer addresses
+
+A peer that changes networks (a laptop at home, then on a VPN) has a primary `base_url` and up to 5
+ordered `alternate_base_urls` of the **same daemon**. Alternates get the same validation as the
+primary, are normalized, and drop duplicates of each other and of the primary. Peers without
+alternates behave as before, apart from the unauthenticated health check.
+
+`FederationAddressBook` picks the address for every caller (capacity, Test, dispatch, link poller,
+cleanup), from one process-wide in-memory instance:
+
+- **Order.** The last address that worked, then the primary, then the alternates. The first whose
+  `GET /health` answers as an Agor daemon wins. Probes carry no key, refuse redirects, and time out
+  after 2.5s (10s for a peer with one address, which has nothing to fall through to). It therefore
+  stays on an alternate that still works after the primary returns.
+- **Cache.** A verified address is reused for 15s, then checked again. Any call that gets no HTTP
+  response marks it unverified, so the next call probes. "No address answers" is remembered for 10s
+  so a page of links does not probe per link. After a restart the book is empty.
+- **Failover.** Only a failure to connect (refused, unreachable, DNS, connect timeout) fails over.
+  An HTTP response to an authenticated call, including 400, 401 and 5xx, is final, and so are a
+  reset, a refused redirect, and an overall request timeout.
+- **No replay.** Reads (an explicit allowlist in `peer-client.ts`) are retried once, and only if
+  probing finds a different address. Every other tool, including branch and session create, is
+  probed immediately before the call and sent at most once, even on a refused connection.
+- **During selection**, an address that answers `/health` with an error or as something other than
+  Agor is skipped, not treated as the peer's answer: it is probably another device.
+
+Each poll tick also refreshes the address of enabled peers that have alternates, so the address
+shown and the links below stay current when nothing else calls the peer.
+
+**Session links.** `remote_url` is stored at dispatch but rebuilt on every read from the peer's
+current config and the address that last worked, so links follow the peer. Before the first contact after a
+restart, the address in use at the last Test is assumed, else the primary. `ui_url` is used as is
+for the primary; for an alternate, its scheme, port and path are kept with the alternate's host (an
+`https` UI therefore needs a certificate valid for that host). Without `ui_url`, links use the
+daemon address. A page already open in the browser keeps the old link until its next refetch (30s).
+
+**Remaining risk.** `/health` is a check against mistakes, not authentication: anything can claim
+`service: agor-daemon`. Private addresses are reused across networks, so a device at the peer's
+address on another network that imitates Agor, or another real Agor daemon there, would receive the
+key. Over plain HTTP, anyone on the path can also read the key. The address is re-verified at most
+15s before a call, so a move inside that window can send a read to an unverified device. Use `https`
+or a VPN address where the network is not trusted, and revoke the key on the peer if in doubt.
 
 ## Cleanup of peer branches
 
@@ -95,6 +144,9 @@ federation:
 
 - **Admin-only.** Every federation route requires `admin`; MCP tools go through those routes.
   The peer key's owner must be an admin on the peer (it creates branches there).
+- **The key only goes to configured addresses** of its own peer, and only after that address passed
+  the health check. Calls started after an address is removed
+  from the peer never use it.
 - **The key is write-only.** Sealed with `encryptApiKey` (AGOR_MASTER_SECRET); responses carry
   only `api_key_hint` (last four characters). Remote error text is bounded and has `agor_sk_…`
   and URL userinfo redacted before it is stored or returned.
@@ -102,7 +154,7 @@ federation:
   `Forbidden` unless `multi_tenancy.mode` is `static`, and the poller starts only in static mode:
   a tenant admin on a shared daemon must not be able to make it call into the host's network.
   Listing and removing existing rows stay available.
-- **Bounded peer calls.** Every request has a timeout (10s probe/poll, 60s session create, 180s
+- **Bounded peer calls.** Every request has a timeout (2.5s or 10s address probe, 10s poll, 60s session create, 180s
   branch create), refuses redirects (`redirect: 'error'`, so the bearer key never follows one),
   and reads at most 1 MiB of body. Peer URLs may be LAN or loopback but never link-local or
   instance-metadata hosts (literal check; admins configure peers, so DNS rebinding is out of
