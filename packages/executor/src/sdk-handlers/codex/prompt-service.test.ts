@@ -1183,62 +1183,72 @@ describe('CodexPromptService - Git writable roots', () => {
     }).toEqual({ indexLock: true, objectWrite: true, refLock: true });
   });
 
-  it('pins a worktree grant to the shared repository .git and nothing wider', async () => {
-    const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agor-codex-worktree-git-'));
-    const fixtureBranchPath = path.join(fixtureRoot, 'branch');
-    const fixtureRepoPath = path.join(fixtureRoot, 'repo');
-    const worktreeGitDir = path.join(fixtureRepoPath, '.git', 'worktrees', 'topic');
-
+  it('rejects a shared .git redirected to another tenant even on fallback', async () => {
+    const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agor-codex-redirect-'));
     try {
-      await fs.mkdir(fixtureBranchPath, { recursive: true });
-      await fs.mkdir(worktreeGitDir, { recursive: true });
-      await fs.writeFile(path.join(fixtureBranchPath, '.git'), `gitdir: ${worktreeGitDir}\n`);
-
-      const pointer = await fs.readFile(path.join(fixtureBranchPath, '.git'), 'utf8');
-      const gitdirMatch = /^gitdir:\s*(.+)$/m.exec(pointer);
-      if (!gitdirMatch) throw new Error('Invalid worktree .git pointer fixture');
-      const resolvedGitDir = path.resolve(fixtureBranchPath, gitdirMatch[1].trim());
-
-      const config = await captureConfig({
-        permissionMode: 'allow-all',
-        storageMode: 'worktree',
-        branchRoot: fixtureBranchPath,
-        repoRoot: fixtureRepoPath,
-      });
-      const roots = getWritableRoots(config);
-      const [writableRoot] = roots;
-
-      // Unlike a clone, a linked worktree cannot be given an isolated commit-
-      // capable Git directory: objects, refs, and reflogs live in this shared
-      // root. Pin the necessary exception exactly so it cannot grow wider.
-      expect({
-        indexLock: writableRootCovers(writableRoot, path.join(resolvedGitDir, 'index.lock')),
-        objectWrite: writableRootCovers(
-          writableRoot,
-          path.join(fixtureRepoPath, '.git', 'objects', 'ab', 'tmp_obj')
-        ),
-        refLock: writableRootCovers(
-          writableRoot,
-          path.join(fixtureRepoPath, '.git', 'refs', 'heads', 'topic.lock')
-        ),
-        worktreeGitPointer: writableRootCovers(writableRoot, path.join(fixtureBranchPath, '.git')),
-        branchWorkingTree: writableRootCovers(writableRoot, fixtureBranchPath),
-        baseRepositoryWorkingTree: writableRootCovers(writableRoot, fixtureRepoPath),
-        repositoryParent: writableRootCovers(writableRoot, fixtureRoot),
-      }).toEqual({
-        indexLock: true,
-        objectWrite: true,
-        refLock: true,
-        worktreeGitPointer: false,
-        branchWorkingTree: false,
-        baseRepositoryWorkingTree: false,
-        repositoryParent: false,
-      });
-      expect(roots).toEqual([path.join(fixtureRepoPath, '.git')]);
+      await fs.symlink(otherRepoBranchPath, path.join(repoRoot, '.git'), 'dir');
+      await expect(
+        captureConfig({ permissionMode: 'allow-all', storageMode: 'worktree', repoRoot })
+      ).rejects.toThrow('symlinked repository .git');
     } finally {
-      await fs.rm(fixtureRoot, { recursive: true, force: true });
+      await fs.rm(repoRoot, { recursive: true, force: true });
     }
   });
+
+  it.each(['topic', 'topic1', 'missing', 'entry symlink', 'parent symlink', 'backlink symlink'])(
+    'selects only a safe worktree gitdir by reverse link: %s',
+    async (scenario) => {
+      const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'agor-codex-worktree-git-'));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const root = await fs.realpath(temp);
+        const branchRoot = path.join(root, 'topic');
+        const repoRoot = path.join(root, 'repo');
+        const shared = path.join(repoRoot, '.git');
+        const registry = path.join(shared, 'worktrees');
+        const outside = path.join(root, 'other-tenant');
+        const pointer = path.join(branchRoot, '.git');
+        await fs.mkdir(branchRoot);
+        await fs.mkdir(outside);
+        await fs.mkdir(shared, { recursive: true });
+        // A forged forward pointer must never choose a writable root.
+        await fs.writeFile(pointer, `gitdir: ${outside}\n`);
+        if (scenario === 'parent symlink') await fs.symlink(outside, registry, 'dir');
+        else await fs.mkdir(registry);
+
+        const sibling = path.join(registry, 'sibling');
+        await fs.mkdir(sibling);
+        await fs.writeFile(path.join(sibling, 'gitdir'), path.join(siblingBranchPath, '.git'));
+        const candidate = path.join(registry, scenario === 'topic1' ? 'topic1' : 'topic');
+        if (scenario === 'entry symlink') await fs.symlink(outside, candidate, 'dir');
+        else await fs.mkdir(candidate);
+        const backlink = path.join(candidate, 'gitdir');
+        if (scenario === 'backlink symlink') {
+          await fs.writeFile(path.join(outside, 'gitdir'), pointer);
+          await fs.symlink(path.join(outside, 'gitdir'), backlink);
+        } else if (scenario !== 'missing') {
+          await fs.writeFile(backlink, `${pointer}\n`);
+        }
+
+        const config = await captureConfig({
+          permissionMode: 'allow-all',
+          storageMode: 'worktree',
+          branchRoot,
+          repoRoot,
+        });
+        const matched = scenario === 'topic' || scenario === 'topic1';
+        expect(getWritableRoots(config)).toEqual(matched ? [shared, candidate] : [shared]);
+        expect(
+          warn.mock.calls.filter(([message]) =>
+            String(message).includes('No safe matching Git worktree entry')
+          )
+        ).toHaveLength(matched ? 0 : 1);
+      } finally {
+        warn.mockRestore();
+        await fs.rm(temp, { recursive: true, force: true });
+      }
+    }
+  );
 
   it.each([
     { permissionMode: 'ask' as const, sandboxMode: 'read-only' as const },
@@ -2150,6 +2160,7 @@ describe('CodexPromptService - event_msg terminal handling (issue #1749)', () =>
     mockBranchesRepo.findById.mockResolvedValue({
       branch_id: 'branch-1',
       path: process.cwd(),
+      storage_mode: 'clone',
     });
 
     return service;
