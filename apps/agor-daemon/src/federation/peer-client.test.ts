@@ -193,6 +193,55 @@ describe('FederationPeerClient', () => {
     expect(await client.findRepoByRemoteUrl('https://github.com/org/repo')).toBeNull();
   });
 
+  const dispatch = { repoId: 'r', boardId: 'b', branchName: 'work', sourceBranch: 'base' };
+  const archived = (name: unknown) =>
+    toolResponse(
+      `An archived branch named '${name}' still owns this workspace path. Unarchive it instead of creating a new branch.`,
+      { isError: true }
+    );
+
+  it('suffixes only archived peer names within the original budget', async () => {
+    let clock = 0;
+    const { client, calls } = fakePeer(
+      {
+        agor_branches_create: ({ branchName }) => {
+          clock += 10000;
+          return branchName === 'work-3' ? toolResponse({ branch_id: 'ok' }) : archived(branchName);
+        },
+      },
+      { now: () => clock }
+    );
+    expect(await client.createBranch(dispatch)).toEqual({ branch_id: 'ok' });
+    expect(calls.map((c) => c.args)).toEqual(
+      ['work', 'work-2', 'work-3'].map((branchName, i) => ({
+        ...dispatch,
+        branchName,
+        autoSuffix: false,
+        waitForReady: true,
+        waitTimeoutMs: 170000 - i * 10000,
+      }))
+    );
+  });
+
+  it.each(['live', 'wrong name', 'expired', 'limit'])(
+    'stops branch creation: %s',
+    async (reason) => {
+      let clock = 0;
+      const { client, calls } = fakePeer(
+        {
+          agor_branches_create: ({ branchName }) => {
+            if (reason === 'live') return toolResponse('Branch already exists', { isError: true });
+            if (reason === 'expired') clock = 180000;
+            return archived(reason === 'wrong name' ? 'other' : branchName);
+          },
+        },
+        { now: () => clock }
+      );
+      await expect(client.createBranch(dispatch)).rejects.toMatchObject({ code: 'branch_failed' });
+      expect(calls).toHaveLength(reason === 'limit' ? 20 : 1);
+    }
+  );
+
   it('creates a branch with waitForReady and fails when it is not ready', async () => {
     const ready = fakePeer({
       agor_branches_create: () =>
@@ -211,6 +260,7 @@ describe('FederationPeerClient', () => {
       boardId: 'board',
       branchName: 'feat',
       sourceBranch: 'feat',
+      autoSuffix: false,
       waitForReady: true,
       waitTimeoutMs: 170_000,
     });

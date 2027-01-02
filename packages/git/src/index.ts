@@ -8,6 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants, existsSync, readdirSync } from 'node:fs';
 import {
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -17,6 +18,7 @@ import {
   realpath,
   rm,
   stat,
+  writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -1080,6 +1082,79 @@ async function withCleanTransportRepository<T>(
   }
 }
 
+/**
+ * Give negotiation a private object snapshot, never a live alternate: Git can
+ * run for-each-ref in an alternate repository, and even a checked alternates
+ * file could be replaced or chained during a credentialed fetch. Copy only
+ * object data (request CoW where available), not links, config or ref names.
+ */
+async function seedTransport(repoPath: string, stagingRepo: string): Promise<void> {
+  const local = createGit(repoPath).git;
+  const location = await local.raw([
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+    '--is-shallow-repository',
+  ]);
+  const [common, shallow, extra] = location.trimEnd().split('\n');
+  if (!isAbsolute(common) || shallow !== 'false' || extra !== undefined) {
+    throw new Error('Unsupported object store');
+  }
+  const objects = join(common, 'objects');
+  const target = join(stagingRepo, 'objects');
+  const entries = async (dir: string) => {
+    if (!(await lstat(dir)).isDirectory()) throw new Error('Unsafe object directory');
+    return readdir(dir, { withFileTypes: true });
+  };
+  const dirs = await entries(objects);
+  if ((await entries(join(objects, 'info'))).some((e) => e.name === 'alternates')) {
+    throw new Error('Indirect object store');
+  }
+
+  const keys = await local.raw(['config', '--name-only', '--list']);
+  if (/^(extensions\.partialclone|remote\..+\.(promisor|partialclonefilter))$/im.test(keys)) {
+    throw new Error('Partial clone');
+  }
+  const refs = await local.raw(['show-ref', '--hash']);
+  const tips = [...new Set(refs.trim().split('\n'))];
+  if (!tips.every((oid) => /^[0-9a-f]{40}$/.test(oid))) throw new Error('Invalid negotiation tips');
+
+  for (const dir of dirs) {
+    const pack = dir.name === 'pack';
+    if (!pack && !/^[0-9a-f]{2}$/.test(dir.name)) continue;
+    const from = join(objects, dir.name);
+    const to = join(target, dir.name);
+    await mkdir(to, { recursive: true });
+    for (const file of await entries(from)) {
+      if (file.name.endsWith('.promisor')) throw new Error('Partial object store');
+      if (!(pack ? /^pack-[0-9a-f]{40}\.(idx|pack)$/ : /^[0-9a-f]{38}$/).test(file.name)) continue;
+      if (!file.isFile()) throw new Error('Unsafe object file');
+      await copyFile(
+        join(from, file.name),
+        join(to, file.name),
+        constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL
+      );
+    }
+  }
+
+  // Synthetic, sorted refs keep even a very large ref set out of argv.
+  await writeFile(
+    join(stagingRepo, 'packed-refs'),
+    tips
+      .map((oid) => `${oid} refs/agor/haves/${oid}\n`)
+      .sort()
+      .join(''),
+    { flag: 'wx' }
+  );
+  // Never advertise a history with missing parents, trees or blobs.
+  const report = await createGit(stagingRepo).git.raw([
+    'fsck',
+    '--connectivity-only',
+    '--no-dangling',
+  ]);
+  if (report.trim()) throw new Error('Incomplete snapshot');
+}
+
 interface RemoteRefTransfer {
   remoteRef: string;
   localRef: string;
@@ -1097,23 +1172,33 @@ async function transferRemoteRefs(
 ): Promise<void> {
   if (refs.length === 0) return;
   const safeRemoteUrl = assertSafeGitRemoteUrl(stripGitUrlCredentials(remoteUrl));
-  await withCleanTransportRepository(safeRemoteUrl, env, async (transportGit, stagingRepo) => {
-    const operation = randomUUID();
-    const staged = refs.map((ref, index) => ({
-      ...ref,
-      stagingRef: `refs/agor/transport/${operation}/${index}${ref.remoteRef.includes('*') ? '/*' : ''}`,
-    }));
-    await transportGit.fetch([
-      safeRemoteUrl,
-      ...staged.map(({ remoteRef, stagingRef }) => `+${remoteRef}:${stagingRef}`),
-    ]);
+  const transfer = (reuse: boolean) =>
+    withCleanTransportRepository(safeRemoteUrl, env, async (transportGit, stagingRepo) => {
+      if (reuse) await seedTransport(repoPath, stagingRepo);
+      const operation = randomUUID();
+      const staged = refs.map((ref, index) => ({
+        ...ref,
+        stagingRef: `refs/agor/transport/${operation}/${index}${ref.remoteRef.includes('*') ? '/*' : ''}`,
+      }));
+      await transportGit.fetch([
+        safeRemoteUrl,
+        ...staged.map(({ remoteRef, stagingRef }) => `+${remoteRef}:${stagingRef}`),
+      ]);
 
-    const localGit = createLocalTransferGit(repoPath).git;
-    await localGit.fetch([
-      stagingRepo,
-      ...staged.map(({ stagingRef, localRef }) => `+${stagingRef}:${localRef}`),
-    ]);
-  });
+      const localGit = createLocalTransferGit(repoPath).git;
+      await localGit.fetch([
+        // Empty staging may be repairing missing objects behind existing refs.
+        ...(reuse ? [] : ['--refetch']),
+        stagingRepo,
+        ...staged.map(({ stagingRef, localRef }) => `+${stagingRef}:${localRef}`),
+      ]);
+    });
+  try {
+    await transfer(true);
+  } catch {
+    // Start clean, including after concurrent GC or an incomplete snapshot.
+    await transfer(false);
+  }
 }
 
 async function listRemoteRef(

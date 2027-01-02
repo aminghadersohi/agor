@@ -38,9 +38,11 @@ The peer is called only through surfaces it already exposes to an `agor_sk_` per
 
 Dispatch: match the local repo on the peer by canonical remote identity (`host/owner/repo`,
 case-insensitive, so ssh and https forms match); if absent, fail with `repo_not_found` (never
-clone). Create a branch named after the local branch (auto-suffixed) from the local branch's git
-ref (or `source_branch`) on the peer's configured board, or its first board. Start a Session with
-the prompt, then write one local link row. The ref must exist on the shared remote.
+clone). Create a branch named after the local branch from the local branch's git
+ref (or `source_branch`) on the peer's configured board, or its first board.
+Only an explicit archived-path conflict for the requested name permits another create with a
+different name (`-2` through `-20`, sharing the original deadline and source ref). Disable peer
+auto-suffixing: a live name must stop dispatch. Start a Session with the prompt, then write one local link row. The ref must exist on the shared remote.
 
 Status: the poller (every 30s, polling only) calls `agor_tasks_get` for each due link and mirrors
 the remote Task status. Terminal states (`completed`, `failed`, `stopped`, `timed_out`) stop status
