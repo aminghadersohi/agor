@@ -31,7 +31,22 @@ export interface FederationPeerStatus {
   error_code?: FederationErrorCode;
   error?: string;
   capacity?: FederationCapacity;
+  /** Result per configured address, primary first. Absent on rows from older builds. */
+  addresses?: FederationAddressStatus[];
 }
+
+/** Unauthenticated `/health` probe of one configured peer address. */
+export interface FederationAddressStatus {
+  base_url: string;
+  ok: boolean;
+  /** The address this daemon used for the peer when the test finished. */
+  in_use: boolean;
+  error_code?: FederationErrorCode;
+  error?: string;
+}
+
+/** Alternate addresses a peer may have in addition to its primary base_url. */
+export const MAX_FEDERATION_ALTERNATE_URLS = 5;
 
 export const FEDERATION_ERROR_CODES = [
   'unreachable',
@@ -49,8 +64,16 @@ export type FederationErrorCode = (typeof FEDERATION_ERROR_CODES)[number];
 export interface FederationPeer {
   peer_id: FederationPeerID;
   name: string;
+  /** Primary address of the peer daemon. */
   base_url: string;
-  /** Browser-facing UI origin of the peer; links fall back to base_url. */
+  /** Ordered fallback addresses of the same daemon, tried after base_url. */
+  alternate_base_urls: string[];
+  /**
+   * The configured address that last answered, from daemon memory. Null before
+   * the first contact after a restart and while no address answers.
+   */
+  active_base_url: string | null;
+  /** Browser-facing UI origin of the peer; links fall back to the address in use. */
   ui_url: string | null;
   /** Board on the peer that dispatched branches are placed on. */
   remote_board_id: string | null;
@@ -67,6 +90,7 @@ export interface FederationPeer {
 export interface FederationPeerCreate {
   name: string;
   base_url: string;
+  alternate_base_urls?: string[];
   api_key: string;
   ui_url?: string | null;
   remote_board_id?: string | null;
@@ -112,7 +136,7 @@ export interface FederationSessionLink {
   remote_branch_id: string;
   remote_session_id: string;
   remote_task_id: string | null;
-  /** Peer UI URL of the remote Session. */
+  /** Peer UI URL of the remote Session, rebuilt on read for the peer address in use. */
   remote_url: string;
   title: string | null;
   status: FederationLinkStatus;

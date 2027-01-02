@@ -3,6 +3,7 @@ import {
   canonicalRepoIdentity,
   FederationPeerClient,
   FederationPeerError,
+  isConnectionFailure,
   MAX_PEER_RESPONSE_BYTES,
   normalizePeerBaseUrl,
   readBoundedText,
@@ -11,6 +12,12 @@ import {
 } from './peer-client';
 
 const KEY = 'agor_sk_peerkey_ABCDEFGHIJKLMNOP';
+
+/** An address source with no probing, so these tests see only the calls themselves. */
+const fixedAddress = (url: string) => ({
+  resolve: async () => url,
+  connectionFailed: () => {},
+});
 
 function toolResponse(payload: unknown, options: { isError?: boolean; sse?: boolean } = {}) {
   const envelope = {
@@ -50,16 +57,13 @@ function fakePeer(
       return handler(body.params.arguments);
     }
     calls.push({ url, init });
-    if (url.endsWith('/health')) {
-      return Response.json({ service: 'agor-daemon', status: 'ok' });
-    }
     if (url.endsWith('/federation/capacity')) {
       return Response.json({ cpu_count: 8, running_tasks: 1, loadavg: [1, 1, 1] });
     }
     return new Response('not found', { status: 404 });
   });
   const client = new FederationPeerClient({
-    baseUrl: 'http://peer.local:3030/',
+    addresses: fixedAddress('http://peer.local:3030'),
     apiKey: KEY,
     fetch,
     ...clientOptions,
@@ -109,10 +113,9 @@ describe('FederationPeerClient', () => {
     const { client, calls } = fakePeer({
       agor_tasks_get: () => toolResponse({ status: 'running' }),
     });
-    await client.health();
     await client.capacity();
     await client.getTaskStatus('task-1');
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(2);
     for (const call of calls) {
       expect(call.url.startsWith('http://peer.local:3030/')).toBe(true);
       expect(call.url).not.toContain(KEY);
@@ -146,28 +149,19 @@ describe('FederationPeerClient', () => {
 
   it('maps 401/403 to unauthorized and network failure to unreachable', async () => {
     const unauthorized = new FederationPeerClient({
-      baseUrl: 'http://peer',
+      addresses: fixedAddress('http://peer'),
       apiKey: KEY,
       fetch: async () => new Response('no', { status: 401 }),
     });
     await expect(unauthorized.capacity()).rejects.toMatchObject({ code: 'unauthorized' });
     const down = new FederationPeerClient({
-      baseUrl: 'http://peer',
+      addresses: fixedAddress('http://peer'),
       apiKey: KEY,
       fetch: async () => {
         throw new TypeError('fetch failed');
       },
     });
-    await expect(down.health()).rejects.toMatchObject({ code: 'unreachable' });
-  });
-
-  it('rejects a /health that is not an Agor daemon', async () => {
-    const client = new FederationPeerClient({
-      baseUrl: 'http://peer',
-      apiKey: KEY,
-      fetch: async () => Response.json({ hello: 'world' }),
-    });
-    await expect(client.health()).rejects.toMatchObject({ code: 'bad_response' });
+    await expect(down.capacity()).rejects.toMatchObject({ code: 'unreachable' });
   });
 
   it('pages repos until the remote URL matches', async () => {
@@ -439,5 +433,36 @@ describe('helpers', () => {
     await expect(readBoundedText(streamed, 32)).rejects.toThrow(/too large/);
     expect(await readBoundedText(new Response('ok'))).toBe('ok');
     expect(MAX_PEER_RESPONSE_BYTES).toBe(1024 * 1024);
+  });
+});
+
+describe('isConnectionFailure', () => {
+  const failed = (code: string, syscall?: string) =>
+    Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error(code), { code, syscall }),
+    });
+
+  it('accepts only failures to connect', () => {
+    expect(isConnectionFailure(failed('ECONNREFUSED', 'connect'))).toBe(true);
+    expect(isConnectionFailure(failed('EHOSTUNREACH', 'connect'))).toBe(true);
+    expect(isConnectionFailure(failed('ENOTFOUND', 'getaddrinfo'))).toBe(true);
+    expect(isConnectionFailure(failed('UND_ERR_CONNECT_TIMEOUT'))).toBe(true);
+    // The peer may already have the request in these cases.
+    expect(isConnectionFailure(failed('ETIMEDOUT', 'read'))).toBe(false);
+    expect(isConnectionFailure(failed('ECONNRESET', 'read'))).toBe(false);
+    expect(isConnectionFailure(failed('UND_ERR_SOCKET'))).toBe(false);
+    expect(
+      isConnectionFailure(new TypeError('x', { cause: new Error('unexpected redirect') }))
+    ).toBe(false);
+    expect(isConnectionFailure(new DOMException('slow', 'TimeoutError'))).toBe(false);
+  });
+
+  it('requires every address family to have failed to connect', () => {
+    const refused = Object.assign(new Error('a'), { code: 'ECONNREFUSED', syscall: 'connect' });
+    const reset = Object.assign(new Error('b'), { code: 'ECONNRESET', syscall: 'read' });
+    const wrap = (errors: Error[]) =>
+      new TypeError('fetch failed', { cause: new AggregateError(errors) });
+    expect(isConnectionFailure(wrap([refused, refused]))).toBe(true);
+    expect(isConnectionFailure(wrap([refused, reset]))).toBe(false);
   });
 });

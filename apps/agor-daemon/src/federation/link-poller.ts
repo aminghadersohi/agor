@@ -19,6 +19,7 @@ import {
   type FederationSessionLink,
   type TenantID,
 } from '@agor/core/types';
+import { type FederationAddressBook, sharedFederationAddressBook } from './address-book.js';
 import {
   FederationPeerClient,
   type FederationPeerClientOptions,
@@ -55,6 +56,8 @@ export interface FederationLinkPollerOptions {
   tenantId?: TenantID | string;
   now?: () => Date;
   clientFactory?: (options: FederationPeerClientOptions) => FederationPeerClient;
+  /** Defaults to the process-wide book shared with the federation routes. */
+  addressBook?: FederationAddressBook;
   intervalMs?: number;
   /** Cleanup windows; defaults to `resolveFederationCleanupSettings(undefined)`. */
   cleanup?: ResolvedFederationCleanupSettings;
@@ -287,12 +290,14 @@ export class FederationLinkPoller {
   private stopped = true;
   private cursor: string | undefined;
   private lastReceivedSweepAt = 0;
+  private readonly addressBook: FederationAddressBook;
   private readonly cleanup: ResolvedFederationCleanupSettings;
 
   constructor(
     private readonly db: TenantScopeAwareDatabase,
     private readonly options: FederationLinkPollerOptions = {}
   ) {
+    this.addressBook = options.addressBook ?? sharedFederationAddressBook;
     this.cleanup = options.cleanup ?? resolveFederationCleanupSettings(undefined);
   }
 
@@ -321,6 +326,7 @@ export class FederationLinkPoller {
   async checkOnce(): Promise<number> {
     const now = this.options.now?.() ?? new Date();
     await this.maybeSweepReceived(now);
+    await this.refreshAddresses();
     const discover = (db: ConstructorParameters<typeof FederationSessionLinkRepository>[0]) =>
       new FederationSessionLinkRepository(db).findDueRefs(now, this.cursor);
     const refs = this.options.tenantId
@@ -343,6 +349,28 @@ export class FederationLinkPoller {
       }
     }
     return polled;
+  }
+
+  /**
+   * Keeps the address in use current for peers that have alternates, so links
+   * to finished Sessions follow a peer that moved even when nothing else calls it.
+   * Unauthenticated probes only; static single-tenant only, like all peer calls.
+   */
+  private async refreshAddresses(): Promise<void> {
+    const { tenantId } = this.options;
+    if (!tenantId) return;
+    try {
+      const peers = await runWithTenantDatabaseScope(this.db, tenantId, (db) =>
+        new FederationPeerRepository(db).findAll()
+      );
+      await Promise.allSettled(
+        peers
+          .filter((peer) => peer.enabled && peer.alternate_base_urls.length > 0)
+          .map((peer) => this.addressBook.resolve(peer))
+      );
+    } catch {
+      console.warn('[federation-link-poller] address_refresh_failed');
+    }
   }
 
   /** The peer-side safety net, piggybacking on this loop (no separate schedule). */
@@ -375,7 +403,7 @@ export class FederationLinkPoller {
     if (link.terminal_at) {
       return this.cleanupOne(
         link,
-        peer && apiKey ? { baseUrl: peer.base_url, apiKey } : null,
+        peer && apiKey ? { addresses: this.addressBook.sourceFor(peer), apiKey } : null,
         tenantId,
         now
       );
@@ -389,7 +417,7 @@ export class FederationLinkPoller {
     } else {
       try {
         const client = (this.options.clientFactory ?? ((o) => new FederationPeerClient(o)))({
-          baseUrl: peer.base_url,
+          addresses: this.addressBook.sourceFor(peer),
           apiKey,
         });
         observed = await client.getTaskStatus(link.remote_task_id);
@@ -429,7 +457,7 @@ export class FederationLinkPoller {
    */
   private async cleanupOne(
     link: FederationSessionLink,
-    peer: { baseUrl: string; apiKey: string } | null,
+    peer: FederationPeerClientOptions | null,
     tenantId: TenantID | string,
     now: Date
   ): Promise<boolean> {

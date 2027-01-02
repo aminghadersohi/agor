@@ -21,11 +21,13 @@ import type {
   SessionID,
   UserID,
 } from '@agor/core/types';
+import { MAX_FEDERATION_ALTERNATE_URLS } from '@agor/core/types';
 import { getSessionUrl } from '@agor/core/utils/url';
 import {
   createTenantBoundDataAccess,
   type TenantBoundDataAccess,
 } from '../utils/tenant-bound-data-access.js';
+import { type FederationAddressBook, sharedFederationAddressBook } from './address-book.js';
 import {
   FederationPeerClient,
   type FederationPeerClientOptions,
@@ -54,6 +56,8 @@ export interface FederationServiceOptions {
    */
   outboundAllowed?: boolean;
   clientFactory?: FederationClientFactory;
+  /** Defaults to the process-wide book shared with the link poller. */
+  addressBook?: FederationAddressBook;
   now?: () => Date;
 }
 
@@ -65,6 +69,7 @@ const MAX_PROMPT_BYTES = 64 * 1024;
 const PEER_FIELDS = new Set([
   'name',
   'base_url',
+  'alternate_base_urls',
   'api_key',
   'ui_url',
   'remote_board_id',
@@ -91,6 +96,26 @@ function optionalUrl(value: unknown, field: string): string | null | undefined {
   }
 }
 
+/** Normalizes, dedupes and bounds alternates, keeping their order. Blank entries are dropped. */
+function alternateUrls(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return [];
+  if (!Array.isArray(value)) throw new BadRequest('alternate_base_urls must be an array of URLs');
+  const urls = value.map((item, index) => optionalUrl(item, `alternate_base_urls[${index}]`));
+  return [...new Set(urls.filter((url): url is string => Boolean(url)))];
+}
+
+/** Drops alternates equal to the primary, then enforces the cap. */
+function finalizeAlternates(alternates: string[], baseUrl: string): string[] {
+  const out = alternates.filter((url) => url !== baseUrl);
+  if (out.length > MAX_FEDERATION_ALTERNATE_URLS) {
+    throw new BadRequest(
+      `alternate_base_urls may list at most ${MAX_FEDERATION_ALTERNATE_URLS} addresses`
+    );
+  }
+  return out;
+}
+
 /** Validates create (all required) or patch (all optional) peer input. */
 export function parsePeerInput(data: unknown, mode: 'create'): FederationPeerCreate;
 export function parsePeerInput(data: unknown, mode: 'patch'): FederationPeerPatch;
@@ -113,6 +138,8 @@ export function parsePeerInput(
     if (!baseUrl) throw new BadRequest('base_url is required');
     out.base_url = baseUrl;
   }
+  const alternates = alternateUrls(body.alternate_base_urls);
+  if (alternates) out.alternate_base_urls = alternates;
   if (body.api_key !== undefined || mode === 'create') {
     if (typeof body.api_key !== 'string' || !/^agor_sk_[A-Za-z0-9_-]{8,}$/.test(body.api_key)) {
       throw new BadRequest('api_key must be an agor_sk_ personal API key from the peer');
@@ -159,33 +186,62 @@ function toBadRequest(error: unknown): never {
   throw error;
 }
 
-/** Remote Session URL in the peer's UI, built from trusted peer config only. */
-export function remoteSessionUrl(
+/**
+ * Peer UI base for one of its addresses. ui_url describes the primary; for an
+ * alternate, keep its scheme, port and path but use the alternate's host.
+ */
+export function peerUiBase(
   peer: Pick<FederationPeer, 'base_url' | 'ui_url'>,
-  sessionId: string
+  address: string
 ): string {
-  return getSessionUrl(sessionId as SessionID, peer.ui_url ?? peer.base_url);
+  if (!peer.ui_url) return address;
+  if (address === peer.base_url) return peer.ui_url;
+  const url = new URL(peer.ui_url);
+  url.hostname = new URL(address).hostname;
+  return url.toString().replace(/\/+$/, '');
 }
 
 export class FederationService {
   private readonly data: TenantBoundDataAccess;
   private readonly clientFactory: FederationClientFactory;
+  private readonly addressBook: FederationAddressBook;
   private readonly now: () => Date;
 
   constructor(private readonly options: FederationServiceOptions) {
     this.data = createTenantBoundDataAccess(options.db);
     this.clientFactory = options.clientFactory ?? ((opts) => new FederationPeerClient(opts));
+    this.addressBook = options.addressBook ?? sharedFederationAddressBook;
     this.now = options.now ?? (() => new Date());
   }
 
-  listPeers(): Promise<FederationPeer[]> {
-    return this.data.read((db) => new FederationPeerRepository(db).findAll());
+  /** Mutates in place: the row carries hidden tenant metadata a copy would lose. */
+  private withActiveAddress(peer: FederationPeer): FederationPeer {
+    peer.active_base_url = this.addressBook.activeAddress(peer);
+    return peer;
+  }
+
+  /**
+   * Remote Session URL in the peer's UI, built from trusted peer config only,
+   * on the address that last worked. Before the first contact after a restart
+   * the last Test is the best hint, then the primary.
+   */
+  private remoteSessionUrl(peer: FederationPeer, sessionId: string): string {
+    const tested = peer.last_status?.addresses?.find((item) => item.in_use)?.base_url;
+    const address =
+      this.addressBook.lastWorkingAddress(peer) ??
+      (tested && peer.alternate_base_urls.includes(tested) ? tested : peer.base_url);
+    return getSessionUrl(sessionId as SessionID, peerUiBase(peer, address));
+  }
+
+  async listPeers(): Promise<FederationPeer[]> {
+    const peers = await this.data.read((db) => new FederationPeerRepository(db).findAll());
+    return peers.map((peer) => this.withActiveAddress(peer));
   }
 
   async getPeer(peerId: string): Promise<FederationPeer> {
     const peer = await this.data.read((db) => new FederationPeerRepository(db).findById(peerId));
     if (!peer) throw new NotFound('Federation peer not found');
-    return peer;
+    return this.withActiveAddress(peer);
   }
 
   private assertOutboundAllowed(): void {
@@ -204,7 +260,11 @@ export class FederationService {
       if (await repo.findByName(input.name)) {
         throw new BadRequest(`A peer named "${input.name}" already exists`);
       }
-      return repo.create({ ...input, created_by: userId });
+      return repo.create({
+        ...input,
+        alternate_base_urls: finalizeAlternates(input.alternate_base_urls ?? [], input.base_url),
+        created_by: userId,
+      });
     });
   }
 
@@ -219,15 +279,24 @@ export class FederationService {
           throw new BadRequest(`A peer named "${input.name}" already exists`);
         }
       }
+      if (input.base_url || input.alternate_base_urls) {
+        const current = await repo.findById(peerId);
+        if (!current) return null;
+        input.alternate_base_urls = finalizeAlternates(
+          input.alternate_base_urls ?? current.alternate_base_urls,
+          input.base_url ?? current.base_url
+        );
+      }
       return repo.update(peerId, input);
     });
     if (!updated) throw new NotFound('Federation peer not found');
-    return updated;
+    return this.withActiveAddress(updated);
   }
 
   async removePeer(peerId: string): Promise<FederationPeer> {
     const peer = await this.getPeer(peerId);
     await this.data.write((db) => new FederationPeerRepository(db).remove(peerId));
+    this.addressBook.forget(peerId);
     return peer;
   }
 
@@ -238,20 +307,26 @@ export class FederationService {
     if (!peer.enabled) throw new BadRequest(`Peer "${peer.name}" is disabled`);
     const apiKey = await this.data.read((db) => new FederationPeerRepository(db).getApiKey(peerId));
     if (!apiKey) throw new NotFound('Federation peer not found');
-    return { peer, client: this.clientFactory({ baseUrl: peer.base_url, apiKey }) };
+    const addresses = this.addressBook.sourceFor(peer);
+    return { peer, client: this.clientFactory({ addresses, apiKey }) };
   }
 
-  /** Probes peer health and capacity, records the outcome, and returns it. Never throws on peer failure. */
+  /**
+   * Probes every configured address, reads capacity from the one in use, records
+   * the outcome, and returns it. Never throws on peer failure.
+   */
   async testPeer(peerId: string): Promise<FederationPeerStatus> {
-    const { client } = await this.clientFor(peerId);
+    const { peer, client } = await this.clientFor(peerId);
+    const probes = await this.addressBook.probeAll(peer);
     let status: FederationPeerStatus;
     try {
-      await client.health();
       const capacity = await client.capacity();
       status = { ok: true, checked_at: this.now().toISOString(), capacity };
     } catch (error) {
       status = errorStatus(error, this.now());
     }
+    const active = this.addressBook.activeAddress(peer);
+    status.addresses = probes.map((probe) => ({ ...probe, in_use: probe.base_url === active }));
     await this.data.write((db) => new FederationPeerRepository(db).recordStatus(peerId, status));
     return status;
   }
@@ -328,7 +403,7 @@ export class FederationService {
             remote_branch_id: remoteBranch.branch_id,
             remote_session_id: remoteSession.session_id,
             remote_task_id: remoteSession.task_id,
-            remote_url: remoteSessionUrl(peer, remoteSession.session_id),
+            remote_url: this.remoteSessionUrl(peer, remoteSession.session_id),
             title: request.title ?? null,
             created_by: userId,
           },
@@ -340,18 +415,29 @@ export class FederationService {
     }
   }
 
-  listLinks(query: Record<string, unknown> = {}): Promise<FederationSessionLink[]> {
+  /**
+   * Links, each with remote_url rebuilt for the address that last worked.
+   * The stored URL is only the address at dispatch time.
+   */
+  async listLinks(query: Record<string, unknown> = {}): Promise<FederationSessionLink[]> {
     const pick = (key: string) =>
       typeof query[key] === 'string' ? (query[key] as string) : undefined;
     const limit = typeof query.$limit === 'number' ? query.$limit : Number(query.$limit ?? 100);
-    return this.data.read((db) =>
-      new FederationSessionLinkRepository(db).find({
+    const { links, peers } = await this.data.read(async (db) => ({
+      links: await new FederationSessionLinkRepository(db).find({
         peerId: pick('peer_id'),
         boardId: pick('local_board_id'),
         branchId: pick('local_branch_id'),
         limit: Number.isFinite(limit) ? limit : 100,
-      })
-    );
+      }),
+      peers: await new FederationPeerRepository(db).findAll(),
+    }));
+    const byId = new Map(peers.map((peer) => [peer.peer_id, peer]));
+    for (const link of links) {
+      const peer = byId.get(link.peer_id);
+      if (peer) link.remote_url = this.remoteSessionUrl(peer, link.remote_session_id);
+    }
+    return links;
   }
 }
 

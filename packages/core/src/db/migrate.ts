@@ -136,6 +136,19 @@ export function createMigrationImpactRegistry(
 
 const MIGRATION_IMPACT_REGISTRY = createMigrationImpactRegistry([
   [
+    '9039_federation_peer_alternate_urls',
+    {
+      requiresOfflineCutover: false,
+      impact: defineMigrationImpact({
+        classification: 'schema',
+        userAction: 'none',
+        rollbackCompatibility: 'compatible',
+        summary:
+          'Adds optional alternate addresses to LAN federation peers. Existing peers keep their single address; older binaries ignore the column.',
+      }),
+    },
+  ],
+  [
     '9038_federation_link_cleanup',
     {
       requiresOfflineCutover: false,

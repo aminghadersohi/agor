@@ -2051,3 +2051,40 @@ describe('federation link cleanup migration', () => {
     }
   });
 });
+
+describe('federation peer alternate URLs migration', () => {
+  it('is additive and needs no offline cutover', () => {
+    for (const dialect of ['sqlite', 'postgresql'] as const)
+      expect(
+        pendingOfflineCutoverMigrations(dialect, {
+          applied: ['9038_federation_link_cleanup'],
+          pending: ['9039_federation_peer_alternate_urls'],
+        })
+      ).toEqual([]);
+  });
+
+  it('gives existing peers an empty list and leaves the rest alone', async () => {
+    const client = createClient({ url: ':memory:' });
+    const migrate = async (tag: string) =>
+      client.executeMultiple(
+        await readFile(new URL(`../../drizzle/sqlite/${tag}.sql`, import.meta.url), 'utf8')
+      );
+    try {
+      await migrate('9037_federation');
+      await migrate('9038_federation_link_cleanup');
+      await client.execute(
+        `INSERT INTO federation_peers (peer_id,name,base_url,api_key_encrypted,created_by,created_at,updated_at)
+          VALUES ('p','laptop','http://laptop.example:3030','sealed','u',1,5)`
+      );
+      await migrate('9039_federation_peer_alternate_urls');
+      expect(
+        (await client.execute('SELECT base_url,alternate_base_urls,enabled FROM federation_peers'))
+          .rows
+      ).toEqual([
+        { base_url: 'http://laptop.example:3030', alternate_base_urls: '[]', enabled: 1 },
+      ]);
+    } finally {
+      client.close();
+    }
+  });
+});

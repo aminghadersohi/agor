@@ -43,6 +43,9 @@ function toPeer(row: PeerRow): FederationPeer {
       peer_id: row.peer_id as FederationPeerID,
       name: row.name,
       base_url: row.base_url,
+      alternate_base_urls: row.alternate_base_urls ?? [],
+      // Runtime state: the daemon's address book fills this in.
+      active_base_url: null,
       ui_url: row.ui_url ?? null,
       remote_board_id: row.remote_board_id ?? null,
       enabled: Boolean(row.enabled),
@@ -95,6 +98,7 @@ export function federationApiKeyHint(apiKey: string): string | null {
 export interface FederationPeerInsert {
   name: string;
   base_url: string;
+  alternate_base_urls?: string[];
   api_key: string;
   ui_url?: string | null;
   remote_board_id?: string | null;
@@ -105,6 +109,7 @@ export interface FederationPeerInsert {
 export interface FederationPeerUpdate {
   name?: string;
   base_url?: string;
+  alternate_base_urls?: string[];
   api_key?: string;
   ui_url?: string | null;
   remote_board_id?: string | null;
@@ -148,6 +153,7 @@ export class FederationPeerRepository {
         peer_id: peerId,
         name: data.name,
         base_url: data.base_url,
+        alternate_base_urls: data.alternate_base_urls ?? [],
         ui_url: data.ui_url ?? null,
         remote_board_id: data.remote_board_id ?? null,
         api_key_encrypted: encryptApiKey(data.api_key),
@@ -167,6 +173,9 @@ export class FederationPeerRepository {
     const set: Record<string, unknown> = { updated_at: new Date() };
     if (data.name !== undefined) set.name = data.name;
     if (data.base_url !== undefined) set.base_url = data.base_url;
+    if (data.alternate_base_urls !== undefined) {
+      set.alternate_base_urls = data.alternate_base_urls;
+    }
     if (data.ui_url !== undefined) set.ui_url = data.ui_url;
     if (data.remote_board_id !== undefined) set.remote_board_id = data.remote_board_id;
     if (data.enabled !== undefined) set.enabled = data.enabled;
