@@ -4394,6 +4394,8 @@ export const federationPeers = pgTable(
     peer_id: text('peer_id').primaryKey(),
     name: text('name').notNull(),
     base_url: text('base_url').notNull(),
+    // 9039: ordered fallback addresses, tried after base_url.
+    alternate_base_urls: t.json<string[]>('alternate_base_urls').notNull().default([]),
     ui_url: text('ui_url'),
     remote_board_id: text('remote_board_id'),
     api_key_encrypted: text('api_key_encrypted').notNull(),

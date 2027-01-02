@@ -18,6 +18,7 @@ async function seed(db: Database, tenantId: string, linkDueAt: Date) {
     const peer = await new FederationPeerRepository(scoped).create({
       name: 'peer',
       base_url: 'http://peer.invalid:3030',
+      alternate_base_urls: [`http://${tenantId}.invalid:3030`],
       api_key: KEY,
       created_by: generateId() as UserID,
     });
@@ -74,13 +75,23 @@ describe.skipIf(!postgresUrl || !enabled)('Federation RLS (PostgreSQL)', () => {
         last_error: 'probe',
         next_poll_at: null,
       });
+      expect((await peers.findById(a.peer.peer_id))?.alternate_base_urls).toEqual([
+        `http://${tenantA}.invalid:3030`,
+      ]);
+      expect(
+        await peers.update(b.peer.peer_id, { alternate_base_urls: ['http://probe.invalid'] })
+      ).toBeNull();
       expect(await new FederationPeerRepository(scoped).remove(b.peer.peer_id)).toBe(false);
     });
     await runWithTenantDatabaseScope(db, tenantB, async (scoped) => {
       expect(
         await new FederationSessionLinkRepository(scoped).findById(b.link.link_id)
       ).toMatchObject({ status: 'dispatched' });
-      expect(await new FederationPeerRepository(scoped).getApiKey(b.peer.peer_id)).toBe(KEY);
+      const peers = new FederationPeerRepository(scoped);
+      expect(await peers.getApiKey(b.peer.peer_id)).toBe(KEY);
+      expect((await peers.findById(b.peer.peer_id))?.alternate_base_urls).toEqual([
+        `http://${tenantB}.invalid:3030`,
+      ]);
     });
   });
 

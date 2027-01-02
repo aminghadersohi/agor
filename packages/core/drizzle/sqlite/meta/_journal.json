@@ -953,6 +953,13 @@
       "when": 1790208000029,
       "tag": "9038_federation_link_cleanup",
       "breakpoints": true
+    },
+    {
+      "idx": 9050,
+      "version": "6",
+      "when": 1790208000030,
+      "tag": "9039_federation_peer_alternate_urls",
+      "breakpoints": true
     }
   ]
 }
