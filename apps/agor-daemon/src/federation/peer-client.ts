@@ -91,6 +91,7 @@ export interface FederationPeerClientOptions {
 
 /** Headroom between the peer-side readiness wait and our HTTP deadline. */
 const READY_WAIT_HTTP_SLACK_MS = 10_000;
+const MAX_BRANCH_NAMES = 20;
 /** Hard cap on follow-up readiness polls, in case a peer returns early. */
 const MAX_READY_POLLS = 50;
 
@@ -364,7 +365,9 @@ export class FederationPeerClient {
         // A redirect could carry the bearer key to another origin or downgrade
         // to plain http; a peer that redirects is misconfigured.
         redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: init.signal
+          ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+          : AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
       // Whatever the cause, check the address again before the next call.
@@ -423,13 +426,15 @@ export class FederationPeerClient {
   async callTool<T = Record<string, unknown>>(
     name: string,
     args: Record<string, unknown>,
-    timeoutMs = this.timeoutMs
+    timeoutMs = this.timeoutMs,
+    signal?: AbortSignal
   ): Promise<T> {
     this.rpcId += 1;
     const response = await this.request(
       '/mcp',
       {
         method: 'POST',
+        signal,
         headers: {
           Accept: 'application/json, text/event-stream',
           'Content-Type': 'application/json',
@@ -538,25 +543,47 @@ export class FederationPeerClient {
     sourceBranch?: string;
   }): Promise<{ branch_id: string }> {
     const deadline = this.now() + this.branchTimeoutMs;
-    const createWaitMs = this.readyWaitMs(this.branchTimeoutMs);
+    const signal = AbortSignal.timeout(this.branchTimeoutMs);
     const toBranchFailed = (error: unknown): never => {
       if (error instanceof FederationPeerError && error.code === 'remote_error') {
         throw new FederationPeerError('branch_failed', error.message);
       }
       throw error;
     };
-    const result = await this.callTool<{ branch_id?: string; _readiness?: BranchReadiness }>(
-      'agor_branches_create',
-      {
-        repoId: input.repoId,
-        boardId: input.boardId,
-        branchName: input.branchName,
-        ...(input.sourceBranch ? { sourceBranch: input.sourceBranch } : {}),
-        waitForReady: true,
-        ...(createWaitMs !== null ? { waitTimeoutMs: createWaitMs } : {}),
-      },
-      this.branchTimeoutMs
-    ).catch(toBranchFailed);
+    type Created = { branch_id?: string; _readiness?: BranchReadiness };
+    const create = async (attempt: number, remainingMs: number): Promise<Created> => {
+      const branchName = attempt === 1 ? input.branchName : `${input.branchName}-${attempt}`;
+      const waitMs = this.readyWaitMs(remainingMs);
+      try {
+        return await this.callTool<Created>(
+          'agor_branches_create',
+          {
+            ...input,
+            branchName,
+            // The peer defaults to suffixing LIVE names, which could duplicate a dispatch.
+            autoSuffix: false,
+            waitForReady: true,
+            ...(waitMs !== null ? { waitTimeoutMs: waitMs } : {}),
+          },
+          remainingMs,
+          signal
+        );
+      } catch (error) {
+        // Only this pre-creation rejection proves we can safely issue another create.
+        const conflict = `agor_branches_create: An archived branch named '${branchName}' still owns this workspace path. Unarchive it instead of creating a new branch.`;
+        if (
+          attempt < MAX_BRANCH_NAMES &&
+          error instanceof FederationPeerError &&
+          error.code === 'remote_error' &&
+          error.message === conflict
+        ) {
+          const left = deadline - this.now();
+          if (left > 0) return create(attempt + 1, left);
+        }
+        return toBranchFailed(error);
+      }
+    };
+    const result = await create(1, this.branchTimeoutMs);
     const branchId = result.branch_id;
     if (!branchId) {
       throw new FederationPeerError('bad_response', 'Peer branch create returned no branch_id');
@@ -570,7 +597,8 @@ export class FederationPeerClient {
       const waited = await this.callTool<{ _readiness?: BranchReadiness }>(
         'agor_branches_wait_for_ready',
         { branchId, waitTimeoutMs: waitMs },
-        waitMs + READY_WAIT_HTTP_SLACK_MS
+        waitMs + READY_WAIT_HTTP_SLACK_MS,
+        signal
       ).catch(toBranchFailed);
       outcome = waited._readiness?.outcome;
     }
